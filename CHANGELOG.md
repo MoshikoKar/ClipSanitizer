@@ -4,6 +4,26 @@ All notable changes to Clip Sanitizer are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-11-30
+
+### Fixed
+
+- High-confidence secrets no longer depend on the generic `HighEntropy` rule: disabling it (or a value shorter than 32 characters) previously exposed `ENCRYPTION_KEY`, `FERNET_KEY`, `ROTATED_KEY_*`, `LICENSE_KEY`, `CONFIDENTIAL_*`, `AUTH_HEX`, `*_B64` values, session cookies and presigned-URL signatures
+- Standalone `github_pat_` tokens were skipped unless the text also contained `gh`
+
+### Added
+
+- Provider key formats: New Relic `NRAK-`, Hugging Face, npm, PyPI, DigitalOcean, Sentry, SendGrid, Slack `xapp-`, Stripe `whsec_`, Google `GOCSPX-`, OpenAI / Anthropic `sk-...`
+- `SessionCookie` (`session=`, `sessionid=`, `PHPSESSID=`, `JSESSIONID=` ...), `SignedURLParam` (`X-Amz-Signature`, `X-Amz-Credential`, `X-Goog-Signature`, `sig=`) and `EnvPin` (`*_PIN`, `OTP_CODE` ...) rules
+- Regression suite over a synthetic 187-line production `.env` (`src-tauri/testdata/production-env.fixture`)
+- The running version is shown next to the app name
+- Patterns panel summarises built-in vs custom rules, how many are active and how many are disabled
+
+### Changed
+
+- `Cargo.toml` is the single version source (`tauri.conf.json` no longer repeats it; the exe and installer both take it from Cargo)
+- The patterns file message now reads `Patterns file: N entries loaded from ...` so zero custom entries is not mistaken for zero active rules
+
 ## [0.2.2] - 2026-11-15
 
 ### Added

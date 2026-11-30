@@ -378,6 +378,8 @@ struct StateView {
     update_channel: String,
     mode: String,
     load_message: String,
+    /// Version embedded in the running executable (from Cargo.toml via the Tauri package info).
+    version: String,
     patterns: Vec<PatternInfo>,
 }
 
@@ -395,6 +397,7 @@ fn view(app: &AppHandle, state: &State<AppState>) -> StateView {
         update_channel: s.update_channel,
         mode: s.mode,
         load_message: state.load_message.lock().unwrap().clone(),
+        version: app.package_info().version.to_string(),
         patterns: state.engine.lock().unwrap().patterns(),
     }
 }

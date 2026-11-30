@@ -29,7 +29,14 @@ const SECRETISH: &str = r#"(?=[^\s,;"'&]*[0-9!@#$%^*_+=/\\~?])"#;
 /// log lines like `password=abc user=bob` keep the per-token rules.
 const ENV_SECRET_KEY: &str = concat!(
     r"(?:[A-Z0-9]+_)*(?:PASS(?:WORD|WD|PHRASE)?|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?",
-    r"|(?:TOTP|HOTP|OTP|MFA|2FA)_?SEED|SEED_?PHRASE|MNEMONIC|RECOVERY_?CODES?|AUTH_\d+)",
+    r"|(?:TOTP|HOTP|OTP|MFA|2FA)_?SEED|SEED_?PHRASE|MNEMONIC|RECOVERY_?CODES?|AUTH_(?:\d+|HEX|ENCODED|BLOB)",
+    // Key material named by its purpose (ENCRYPTION_KEY, FERNET_KEY, ROTATED_KEY_CURRENT, NEW_RELIC_LICENSE_KEY ...).
+    // These must not depend on the value happening to pass the generic HighEntropy heuristic.
+    r"|(?:EN|DE)CRYPTION_?KEY|CRYPTO_?KEY|CIPHER_?KEY|SIGNING_?KEY|FERNET_?KEY|HMAC_?KEY|MASTER_?KEY|ROTATED_?KEY",
+    r"|LICENSE_?KEY|AES_?KEY|WRAPPING_?KEY|SHARED_?KEY|SESSION_?KEY|COOKIE_?KEY|APP_?KEY|ACCOUNT_?KEY|INGEST_?KEY",
+    r"|WEBHOOK_?KEY|SIGNATURE|CONFIDENTIAL",
+    // Values the author marked as encoded data: replaced whole, never decoded.
+    r"|B64|BASE64)",
     // A trailing segment naming a setting (SECRET_BUILD_VERSION, TOKEN_TIMEOUT_MS, PASSWORD_MIN_LENGTH ...)
     // means the key describes configuration about a secret, not the secret itself.
     r"(?:_(?!(?:ENABLED|DISABLED|ENABLE|REQUIRED|VERSION|BUILD|TIMEOUT|MS|SECONDS|MINUTES|HOURS|DAYS|TTL|EXPIRES|EXPIRY",
@@ -46,6 +53,7 @@ const KEY_CARD: &str = r"CARD_?(?:NUMBER|NO|CVV2?|CVC|EXPIRY|EXP(?:IRATION)?(?:_
 const KEY_BANK: &str = r"IBAN|(?:ROUTING|ACCOUNT|BANK_?ACCOUNT|SWIFT|BIC|SORT)_?(?:NUMBER|NO|CODE)|BANK_?ACCOUNT";
 const KEY_PASSPORT: &str = r"PASSPORT(?:_?(?:NUMBER|NO))?";
 const KEY_DOB: &str = r"DATE_?OF_?BIRTH|DOB|BIRTH_?DATE";
+const KEY_PIN: &str = r"PIN(?:_?CODE)?|PASSCODE|OTP(?:_?CODE)?|MFA_?CODE|SECURITY_?CODE";
 
 /// `UPPER_CASE_KEY` regex: optional prefix segments, then one of the alternatives.
 fn env_key(alternatives: &str) -> String {
@@ -115,6 +123,16 @@ fn iban_ok(value: &str) -> bool {
 fn pii_ok(value: &str) -> bool {
     let v = value.trim().to_ascii_lowercase();
     !(v.starts_with("${") || ["true", "false", "yes", "no", "on", "off", "null", "none"].contains(&v.as_str()))
+}
+
+/// 4-12 digits: a PIN / OTP. Shorter numbers (GPIO_PIN=17) are pin numbers, not secrets.
+fn pin_ok(value: &str) -> bool {
+    (4..=12).contains(&value.len()) && value.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Provider keys with a generic prefix (`sk-...`) must look random: upper and lower case letters.
+fn mixed_case_ok(value: &str) -> bool {
+    value.chars().any(|c| c.is_ascii_uppercase()) && value.chars().any(|c| c.is_ascii_lowercase())
 }
 
 fn host_ok(value: &str) -> bool {
@@ -368,9 +386,26 @@ fn default_specs() -> Vec<Spec> {
              "user:password inside URLs").gate(&["://"]),
         spec("CloudToken", concat!(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}",
                                    r"|\bglpat-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{35}\b",
-                                   r"|\b[sr]k_(?:live|test)_[0-9A-Za-z]{10,}"),
-             "<TOKEN>", 95, "AWS, GitHub, GitLab, Slack, Google and Stripe keys").hashed()
-            .gate(&["akia", "asia", "gh", "glpat-", "xox", "aiza", "k_live_", "k_test_"]),
+                                   r"|\b[sr]k_(?:live|test)_[0-9A-Za-z]{10,}|\bwhsec_[A-Za-z0-9+/=]{20,}",
+                                   r"|\bNRAK-[A-Za-z0-9]{27}\b|\bhf_[A-Za-z0-9]{30,}\b|\bnpm_[A-Za-z0-9]{36}\b|\bpypi-[A-Za-z0-9_-]{50,}",
+                                   r"|\bdop_v1_[a-f0-9]{64}\b|\bsntrys_[A-Za-z0-9_=+/-]{40,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+                                   r"|\bxapp-\d-[A-Za-z0-9-]{10,}|\bGOCSPX-[A-Za-z0-9_-]{20,}"),
+             "<TOKEN>", 95, "AWS, GitHub, GitLab, Slack, Google, Stripe, New Relic, Hugging Face, npm, PyPI, DigitalOcean, Sentry and SendGrid keys")
+            .hashed()
+            .gate(&["akia", "asia", "gh", "github_pat_", "glpat-", "xox", "aiza", "k_live_", "k_test_", "whsec_", "nrak-", "hf_", "npm_",
+                    "pypi-", "dop_v1_", "sntrys_", "sg.", "xapp-", "gocspx-"]),
+        spec("AIProviderKey", r"\bsk-(?:ant-[a-z]+\d*-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}", "<TOKEN>", 95,
+             "OpenAI / Anthropic style sk-... keys (mixed case required)").hashed().validate(mixed_case_ok).gate(&["sk-"]),
+        // Bare `sid=` only: EMPLOYEE_SID=S-1-5-21-... is a Windows SID, handled by the SID rule.
+        spec("SessionCookie", concat!(r#"(?<![A-Za-z0-9_.-])(?i:sid|(?:[A-Za-z0-9]+[-_.])*(?:session(?:[-_.]?id)?|sess(?:id)?"#,
+                                      r#"|phpsessid|jsessionid|asp\.net_sessionid|connect\.sid|remember[-_]?(?:me|token)))"#,
+                                      r#"=(?P<value>[^\s;,"'&<>]{8,})"#),
+             "<SESSION>", 91, "Session cookies / ids (session=, sessionid=, PHPSESSID=, JSESSIONID=, connect.sid= ...)")
+            .hashed().validate(literal_ok).gate(&["sess", "sid", "remember"]),
+        spec("SignedURLParam", concat!(r#"(?<=[?&;])(?i:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)"#,
+                                       r#"|x-ms-signature|x-signature|signature|sig)=(?P<value>[^&\s"'#<>]+)"#),
+             "<SIGNATURE>", 91, "Presigned URL signatures / credentials (X-Amz-Signature, X-Goog-Signature, Azure SAS sig= ...)")
+            .hashed().gate(&["sig"]),
         spec("JWTToken", r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*", "<JWT_TOKEN>", 92,
              "JSON Web Tokens anywhere in the text").hashed().gate(&["eyj"]),
         spec("AuthHeader", r"(?<![A-Za-z0-9])(?i:Bearer|Basic|Token|Negotiate|NTLM|Digest)\s+(?P<value>[A-Za-z0-9._~+/=-]{8,})",
@@ -386,7 +421,11 @@ fn default_specs() -> Vec<Spec> {
         spec("EnvSecret", env_line(ENV_SECRET_KEY),
              "<SECRET>", 85, "Whole value of KEY=... lines whose key names a password / secret / token / key (incl. commented-out lines)")
             .hashed().validate(env_secret_ok)
-            .gate(&["pass", "pwd", "secret", "token", "key", "credential", "seed", "mnemonic", "recovery", "auth_"]),
+            .gate(&["pass", "pwd", "secret", "token", "key", "credential", "seed", "mnemonic", "recovery", "auth_",
+                    "signature", "confidential", "b64", "base64"]),
+        spec("EnvPin", env_line(&env_key(KEY_PIN)), "<PIN>", 85,
+             "Numeric PINs / one-time codes (exempt from the short-number rule that protects config values)")
+            .validate(pin_ok).gate(&["pin", "passcode", "otp", "code"]),
         spec("EnvName", env_line(&env_key(KEY_NAME)), "<NAME>", 85, "Value of KEY=... lines whose key names this kind of personal data")
             .validate(pii_ok).gate(&["name"]),
         spec("EnvPhone", env_line(&env_key(KEY_PHONE)), "<PHONE>", 85, "Value of KEY=... lines whose key names this kind of personal data")
@@ -642,7 +681,7 @@ impl Engine {
             }
         }
         self.sort();
-        let mut msg = format!("Loaded {loaded} patterns");
+        let mut msg = format!("Patterns file: {loaded} entries loaded");
         if !skipped.is_empty() {
             msg += &format!(", skipped {}: {}", skipped.len(), skipped.iter().take(3).cloned().collect::<Vec<_>>().join("; "));
         }
@@ -895,7 +934,7 @@ mod tests {
             {"name": "Email", "enabled": false},
             {"name": "IPPort", "regex": "\\b\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}:\\d{1,5}\\b", "replacement": "<IP>:<PORT>"}
         ]}"#).unwrap();
-        assert!(msg.starts_with("Loaded 4 patterns, skipped 2"), "{msg}");
+        assert!(msg.starts_with("Patterns file: 4 entries loaded, skipped 2"), "{msg}");
         let out = e.sanitize("TCK-42 a@b.com me#host 10.0.0.1:80", b"s").text;
         assert_eq!(out, "TCK-<N> a@b.com host at me <IP>:<PORT>");
         assert!(e.patterns().iter().any(|p| p.name == "IPPort" && p.priority == 100));
@@ -1126,5 +1165,293 @@ M=mongodb://u:p@db.corp.acme.example/x mail a@acme.example");
         let joined: String = r.segments.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, r.text);
         assert_eq!(r.segments.iter().filter(|s| s.hit.is_some()).count(), 3);
+    }
+}
+
+/// Regression suite built on a synthetic production `.env` (`testdata/production-env.fixture`).
+/// Every assertion checks that the ORIGINAL value is gone, not merely that something was replaced.
+#[cfg(test)]
+mod production_fixture {
+    use super::*;
+
+    /// Provider prefixes / PEM headers in the fixture are split with `%%` so repository secret scanners
+    /// do not flag the fake keys; the marker is removed before use.
+    fn fixture() -> String {
+        // Normalised to LF: Windows checkouts with core.autocrlf turn the fixture into CRLF.
+        include_str!("../testdata/production-env.fixture").replace("%%", "").replace("\r\n", "\n")
+    }
+
+    fn engine(strict: bool) -> Engine {
+        let mut e = Engine::with_defaults("nobody_x", "NOHOST_X", "");
+        e.set_strict(strict);
+        e
+    }
+
+    fn run(e: &Engine, text: &str) -> String {
+        e.sanitize(text, b"fixture-salt").text
+    }
+
+    /// Hash digits depend on the salt; compare placeholders by category only.
+    fn norm(text: &str) -> String {
+        Regex::new(r"(<HASHED_[A-Z]+_)[0-9A-F]{12}>").unwrap().replace_all(text, "${1}X>").into_owned()
+    }
+
+    fn line<'a>(text: &'a str, key: &str) -> &'a str {
+        let prefix = format!("{key}=");
+        text.lines().find(|l| l.trim_start().starts_with(&prefix)).unwrap_or_else(|| panic!("no {key} line"))
+    }
+
+    /// Raw value of `KEY=value` with surrounding quotes removed.
+    fn value<'a>(text: &'a str, key: &str) -> &'a str {
+        let l = line(text, key);
+        l[l.find('=').unwrap() + 1..].trim_matches(|c| c == '\'' || c == '"')
+    }
+
+    /// Keys whose whole value is a credential / secret and must never survive.
+    const SECRET_KEYS: &[&str] = &[
+        "ADMIN_PASSWORD", "ROOT_PASSWORD", "DB_PASSWORD", "POSTGRES_PASSWORD", "REDIS_PASSWORD", "SMTP_PASSWORD",
+        "LDAP_BIND_PASSWORD", "BACKUP_ENCRYPTION_PASSPHRASE", "SESSION_SECRET", "COOKIE_SIGNING_SECRET", "JWT_SECRET",
+        "JWT_REFRESH_SECRET", "NEXTAUTH_SECRET", "ENCRYPTION_KEY", "FERNET_KEY", "HMAC_SECRET", "CSRF_SECRET", "TOTP_SEED",
+        "RECOVERY_CODES", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AZURE_CLIENT_SECRET",
+        "GCP_API_KEY", "GOOGLE_OAUTH_CLIENT_SECRET", "CLOUDFLARE_API_TOKEN", "DIGITALOCEAN_ACCESS_TOKEN", "VERCEL_TOKEN",
+        "NETLIFY_AUTH_TOKEN", "GITHUB_TOKEN", "GH_FINE_GRAINED_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "PYPI_TOKEN",
+        "DOCKER_PASSWORD", "SENTRY_AUTH_TOKEN", "DATADOG_API_KEY", "NEW_RELIC_LICENSE_KEY", "SLACK_BOT_TOKEN",
+        "SLACK_APP_TOKEN", "DISCORD_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+        "TWILIO_AUTH_TOKEN", "SENDGRID_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN", "DATABASE_URL",
+        "MSSQL_CONNECTION_STRING", "v", "q7", "SVC__PWD", "CONFIDENTIAL_VALUE", "AUTH_0", "AUTH_1",
+        "PASSWORD_WITH_EQUALS", "PASSWORD_WITH_HASH", "QUOTED_SECRET", "UNICODE_SECRET", "ROTATED_KEY_PREVIOUS",
+        "ROTATED_KEY_CURRENT", "ROTATED_KEY_NEXT", "PASSWORD_B64", "AUTH_HEX", "URL_ENCODED_SECRET",
+        "DOUBLE_URL_ENCODED_SECRET", "TOKEN_PART_A", "TOKEN_PART_B", "TOKEN_PART_C", "JWT_PAYLOAD_B64", "NESTED_B64",
+        "KUBE_CONFIG_B64", "LOW_ENTROPY_PASS", "GENERIC_SECRET", "ACCESS_TOKEN", "PASSWORD",
+    ];
+
+    /// Secrets embedded inside URLs, headers, cookies, JSON, DSNs and key blocks.
+    const EMBEDDED_SECRETS: &[&str] = &[
+        "alo4ioUcyN3eWwmH0fDcuy", "wGbX5GYpSCvNdenpzbHA", "T2i6vcGzemEt4rTd51", "1boo1K88ehDjnaYvb8HF0UI1",
+        "VwQ706PnRND2YzPaJWdTvc", "YHBY9uHnRKvcYqOE7UR", "K0GDARdZeugby3TAafy4qoxlw", "bKJy2BnpoOQZRRQ",
+        "ZNFv34Etmb6FMPS7DaxTefgXZPBWWoVFUBv2Y2grO9m1D", "GKK9nF3T2JeggaaNYqlnXEcSxy4SQGbP7aRJSkAn", "P2auwPmkOuixQZevAFG4Z2iq",
+        "9OQAQOIMPC6XEETR", "b6e34ec520d9e5456e04e6e4a67a68d6f9fc2412114c2887c162c928ad1ec7ec", "2Glmw50E5uaMccY7nlPznNIzkutep",
+        "w3531s4hNJz1PgoiDjzLbraJSlyIfez55L9j", "iJtSedBPk6p7lLriSoTXeQxg0gS9", "9QtQMgBLvKbTtGNktluyfGeJbPnOgssSGImGIGy43sL9fgoG",
+        "5LqvKYWyAOzI8tcUBGmS", "VeryLongPassw0rd", "cHJleWVzOlRoQWozYTRCZXc2RVlLeThiRjR6IQ", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "edxpWCEP02MRMqD0pdR_NGvAgAo_6pW-45wLJ5alC8c", "ygEAIc/zLq", "Do4nXv93D0k26", "0FxQ9OMBVV0x", "XkYei2w4t2P5",
+        "midnight orchard", "horse battery staple", "Sëcrët", "密碼",
+    ];
+
+    /// Personal, financial and identity values (redacted in both modes).
+    const PERSONAL: &[&str] = &[
+        "Paula", "Reyes", "202-555-0148", "Harbor Plaza", "078-05-1120", "4111111111111111", "GB82WEST12345698765432",
+        "021000021", "987654321012", "K68241975", "1988-07-19", "paula.reyes", "liam.chen", "helpdesk@", "secops@",
+        "preyes", "lchen", "S-1-5-21-1998912400", "1b6e3b4f-94a1", "02:42:ac:11:00:02", "10.46.18.", "172.22.9.4",
+        "198.51.100.48", "2001:db8:85a3", "northstar.example",
+    ];
+
+    /// Lines that carry no secret and must come through byte-for-byte in every mode.
+    const UNCHANGED: &[&str] = &[
+        "APP_ENV=production", "APP_DEBUG=false", "NODE_ENV=production", "LOG_LEVEL=debug", "LOG_REQUEST_HEADERS=true",
+        "LOG_AUTH_ERRORS=true", " AWS_PROFILE=production-admin", "AWS_REGION=us-east-1", "EMPTY=", "NULL_VALUE=null",
+        "BOOLEAN_SECRET=false", "PUBLIC_KEY_HINT=public", "NON_SECRET_BUILD_VERSION=6.3.1", "NON_SECRET_FEATURE_FLAG=true",
+        "NON_SECRET_TIMEOUT_MS=30000", "COMMENT_STYLE_VALUE='abc#def'", "# Authentication", "# Ambiguities and controls",
+    ];
+
+    fn assert_no_leaks(src: &str, out: &str, keys: &[&str], context: &str) {
+        for key in keys {
+            let original = value(src, key);
+            assert!(!original.is_empty(), "fixture value for {key} is empty");
+            assert!(!value(out, key).contains(original), "[{context}] {key} leaked: {}", line(out, key));
+            if original.chars().count() >= 8 {
+                assert!(!out.contains(original), "[{context}] {key} value leaked elsewhere");
+            }
+        }
+        for s in EMBEDDED_SECRETS {
+            assert!(!out.contains(s), "[{context}] embedded secret {s} leaked");
+        }
+    }
+
+    #[test]
+    fn fixture_is_the_original_test_file() {
+        let src = fixture();
+        assert_eq!(src.lines().count(), 187);
+        assert!(src.contains("AWS_ACCESS_KEY_ID=AKIA") && src.contains("-----BEGIN PRIVATE KEY-----"));
+    }
+
+    #[test]
+    fn no_secret_or_personal_value_survives_in_either_mode() {
+        let src = fixture();
+        for strict in [false, true] {
+            let out = run(&engine(strict), &src);
+            let ctx = if strict { "strict" } else { "standard" };
+            assert_no_leaks(&src, &out, SECRET_KEYS, ctx);
+            assert!(!out.contains(value(&src, "x")), "[{ctx}] x leaked");
+            for p in PERSONAL {
+                assert!(!out.contains(p), "[{ctx}] personal value {p} leaked");
+            }
+            for (key, v) in [("CARD_CVV", "731"), ("CARD_EXPIRY", "08/29")] {
+                assert!(!value(&out, key).contains(v), "[{ctx}] {key} leaked");
+            }
+        }
+    }
+
+    /// Root cause of the reported regression: these secrets were only caught by the generic HighEntropy
+    /// heuristic, so switching it off (the usual way to cut false positives) exposed them. Each must now
+    /// be covered by a key-context or provider-format rule of its own.
+    #[test]
+    fn high_confidence_secrets_do_not_depend_on_high_entropy() {
+        let src = fixture();
+        let mut via_api = engine(false);
+        assert!(via_api.set_enabled("HighEntropy", false));
+        let mut via_config = engine(false);
+        via_config.load_config_str(r#"{"patterns": [{"name": "HighEntropy", "enabled": false}]}"#).unwrap();
+        for (e, ctx) in [(via_api, "disabled in UI"), (via_config, "disabled in config")] {
+            let out = run(&e, &src);
+            assert_no_leaks(&src, &out, SECRET_KEYS, ctx);
+            // Only the key-less `x=<random>` line legitimately needs the entropy heuristic.
+            assert!(out.contains(line(&src, "x")), "{ctx}: expected x to be the only entropy-only value");
+        }
+    }
+
+    #[test]
+    fn provider_formats_are_caught_without_key_context() {
+        let src = fixture();
+        let mut e = engine(false);
+        e.set_enabled("HighEntropy", false);
+        for key in ["AWS_ACCESS_KEY_ID", "GCP_API_KEY", "GOOGLE_OAUTH_CLIENT_SECRET", "DIGITALOCEAN_ACCESS_TOKEN", "GITHUB_TOKEN",
+                    "GH_FINE_GRAINED_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "PYPI_TOKEN", "SENTRY_AUTH_TOKEN",
+                    "NEW_RELIC_LICENSE_KEY", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+                    "SENDGRID_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN"] {
+            let v = value(&src, key);
+            let out = run(&e, &format!("note: copied {v} from the dashboard"));
+            assert!(!out.contains(v), "{key} format not recognised: {out}");
+            assert!(out.starts_with("note: copied <HASHED_") && out.ends_with("> from the dashboard"), "{key}: {out}");
+        }
+    }
+
+    #[test]
+    fn most_specific_placeholders() {
+        let out = norm(&run(&engine(false), &fixture()));
+        for want in [
+            "ADMIN_FULL_NAME=<NAME>", "ADMIN_PHONE=<PHONE>", "ADMIN_ADDRESS=<ADDRESS>", "ADMIN_USERNAME=<USER>",
+            "EMPLOYEE_SID=<HASHED_SID_X>", "USER_GUID=<GUID>", "DEVICE_MAC=<MAC>", "PUBLIC_IPV6=<IPV6>", "CIDR_RANGE=<IP>/20",
+            "ENCRYPTION_KEY=<HASHED_ENVSECRET_X>", "FERNET_KEY=<HASHED_ENVSECRET_X>", "TOTP_SEED=<HASHED_ENVSECRET_X>",
+            "RECOVERY_CODES=<HASHED_ENVSECRET_X>", "AWS_ACCESS_KEY_ID=<HASHED_CLOUDTOKEN_X>",
+            "AWS_SECRET_ACCESS_KEY=<HASHED_ENVSECRET_X>", "NEW_RELIC_LICENSE_KEY=<HASHED_CLOUDTOKEN_X>",
+            "OPENAI_API_KEY=<HASHED_AIPROVIDERKEY_X>", "ANTHROPIC_API_KEY=<HASHED_AIPROVIDERKEY_X>",
+            "MONGO_URI=mongodb+srv://<CREDENTIALS>@<HOST>/admin?retryWrites=true&w=majority",
+            "AUTHORIZATION_HEADER=Bearer <HASHED_JWTTOKEN_X>", "BASIC_AUTH_HEADER=Basic <HASHED_AUTHHEADER_X>",
+            r#"COOKIE_HEADER="session=<HASHED_SESSIONCOOKIE_X>; refresh_token=<HASHED_REFRESHTOKEN_X>; csrftoken=<HASHED_ACCESSTOKEN_X>""#,
+            concat!(r#"S3_SIGNED_URL="https://northstar-archive.example/reports/payroll.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256"#,
+                    r#"&X-Amz-Credential=<HASHED_SIGNEDURLPARAM_X>&X-Amz-Signature=<HASHED_SIGNEDURLPARAM_X>""#),
+            r#"USER_PROFILE_JSON='{"name":"<NAME>","email":"<EMAIL>","phone":"<PHONE>","ssn":"<SSN>","ip":"<IP>"}'"#,
+            r#"NOTIFICATION_ENDPOINT="https://<HOST>/notify?token=<HASHED_ACCESSTOKEN_X>&email=<EMAIL>""#,
+            "misc=password=<HASHED_PASSWORD_X>;role=admin", r#"notes="Please contact <EMAIL> or call <PHONE>""#,
+            "DATA_SOURCE=user=<USER> password=<HASHED_PASSWORD_X> host=<IP>",
+            "PASSWORD_WITH_EQUALS=<HASHED_ENVSECRET_X>", "PASSWORD_WITH_HASH='<HASHED_ENVSECRET_X>'",
+            "GENERIC_SECRET=<HASHED_ENVSECRET_X>", "LEADING_TRAILING_SECRET='<HASHED_SECRETKEY_X>'",
+            "TLS_PRIVATE_KEY='<PRIVATE_KEY>'", "SSH_PRIVATE_KEY='<PRIVATE_KEY>'", "PGP_PRIVATE_KEY='<PRIVATE_KEY>'",
+            "CARDHOLDER_NAME=<NAME>", "CARD_NUMBER=<CARD>", "CARD_EXPIRY=<CARD>", "CARD_CVV=<CARD>", "IBAN=<BANK_ACCOUNT>",
+            "US_ROUTING_NUMBER=<BANK_ACCOUNT>", "US_ACCOUNT_NUMBER=<BANK_ACCOUNT>", "PASSPORT_NUMBER=<PASSPORT>", "SSN=<SSN>",
+            "DATE_OF_BIRTH=<DOB>", "IP_WHITELIST=<IP>,<IP>,<IP>",
+        ] {
+            assert!(out.lines().any(|l| l == want), "missing line {want}\n--- got:\n{out}");
+        }
+    }
+
+    #[test]
+    fn non_sensitive_values_and_structure_are_preserved() {
+        let src = fixture();
+        for strict in [false, true] {
+            let out = run(&engine(strict), &src);
+            assert_eq!(out.lines().count(), src.lines().count(), "line count changed");
+            for keep in UNCHANGED {
+                assert!(out.lines().any(|l| l == *keep), "strict={strict}: damaged {keep:?}");
+            }
+            // Every key name (text before the first `=`) is kept, so the result is still a usable .env skeleton.
+            for (a, b) in src.lines().zip(out.lines()) {
+                if let Some(i) = a.find('=') {
+                    assert!(b.starts_with(&a[..=i]), "strict={strict}: key damaged {a:?} -> {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standard_and_strict_policies() {
+        let src = fixture();
+        let std = run(&engine(false), &src);
+        for want in ["APP_NAME=Northstar Operations Gateway", "GCP_PROJECT_ID=northstar-prod-ops", "UNC_BACKUP_PATH=<UNC_PATH>",
+                     "LINUX_SECRET_PATH=<PATH>", r"WINDOWS_PROFILE=C:\Users\<USERNAME>\AppData\Roaming\Northstar",
+                     "PUBLIC_CALLBACK=https://<HOST>/oauth/callback", "LDAP_SERVER=ldaps://<HOST>:<PORT>"] {
+            assert!(std.lines().any(|l| l == want), "standard: missing {want}");
+        }
+        let strict = run(&engine(true), &src);
+        let lower = strict.to_lowercase();
+        for gone in ["northstar", "filesrv", r"c:\users", "/etc/"] {
+            assert!(!lower.contains(gone), "strict kept {gone}");
+        }
+        for want in ["APP_NAME=<ORG> Operations Gateway", "WINDOWS_PROFILE=<PATH>"] {
+            assert!(strict.lines().any(|l| l == want), "strict: missing {want}");
+        }
+    }
+
+    #[test]
+    fn sanitized_output_is_stable() {
+        let src = fixture();
+        for strict in [false, true] {
+            let e = engine(strict);
+            let once = run(&e, &src);
+            assert_eq!(run(&e, &once), once, "strict={strict}: second pass changed the output");
+        }
+    }
+
+    #[test]
+    fn custom_patterns_still_compose_with_the_fixture() {
+        let src = format!("{}TICKET=NS-4821\n", fixture());
+        let mut e = engine(false);
+        let msg = e.load_config_str(r#"{"patterns": [
+            {"name": "Ticket", "regex": "NS-(?P<value>\\d+)", "replacement": "<N>", "priority": 50},
+            {"name": "Email", "enabled": false}
+        ]}"#).unwrap();
+        assert!(msg.starts_with("Patterns file: 2 entries loaded"), "{msg}");
+        let out = run(&e, &src);
+        assert!(out.contains("TICKET=NS-<N>\n"), "custom pattern not applied");
+        // Email disabled: the mailbox name survives (the learned organisation host is still masked).
+        assert!(out.contains("SUPPORT_EMAIL=helpdesk@<HOST>\n"), "disabled built-in still ran");
+        assert_no_leaks(&src, &out, SECRET_KEYS, "custom config");
+    }
+
+    #[test]
+    fn large_clipboard_input_stays_fast() {
+        // ~0.2 MB. Release builds take ~1 s here; the bound is generous for unoptimised parallel test runs.
+        let src = fixture().repeat(20);
+        let e = engine(true);
+        let start = std::time::Instant::now();
+        let r = e.sanitize(&src, b"fixture-salt");
+        let secs = start.elapsed().as_secs_f64();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(!r.text.contains("ZNFv34Etmb6FMPS7DaxTefgXZPBWWoVFUBv2Y2grO9m1D"));
+        assert!(secs < 30.0, "too slow: {secs:.1}s");
+    }
+
+    /// The new rules must not depend on value length, and must not fire on look-alike config values.
+    #[test]
+    fn new_rules_short_values_and_false_positives() {
+        let e = engine(false);
+        for (text, secret) in [
+            ("ENCRYPTION_KEY=0a1b2c3d", "0a1b2c3d"), ("SIGNING_KEY=Zx81kQ", "Zx81kQ"), ("LICENSE_KEY=AB12-CD34", "AB12-CD34"),
+            ("Cookie: sessionid=Ab12Cd34ef; theme=dark", "Ab12Cd34ef"), ("Cookie: PHPSESSID=9f8e7d6c5b", "9f8e7d6c5b"),
+            ("GET /f?X-Amz-Signature=abc123&x=1", "abc123"), ("https://acct.blob.example/c?sv=2022&sig=Zm9v%2Bbar%3D", "Zm9v"),
+            ("ADMIN_PIN=4821", "4821"), ("OTP_CODE=123456", "123456"), ("SECRET_PIN=0042", "0042"),
+            ("ADMIN_PASSWORD=1234", "1234"), ("BACKUP_B64=YWJj", "YWJj"),
+        ] {
+            let out = run(&e, text);
+            assert!(!out.contains(secret), "{text} -> {out}");
+        }
+        assert!(run(&e, "Cookie: sessionid=Ab12Cd34ef; theme=dark").ends_with("; theme=dark"));
+        let keep = concat!(
+            "GPIO_PIN=17\nLICENSE=MIT\nLICENSE_TYPE=commercial\nSIGNATURE_ALGORITHM=RS256\nSESSION_TIMEOUT=3600\n",
+            "session=new\nPRIMARY_KEY=id\nSORT_KEY=created_at\nCACHE_KEY_PREFIX=app\nAPP_KEY_ROTATION=false\n",
+            "slug sk-production-cluster-name-1234567890 ok\nTOKEN_JOINED_ENABLED=true\n",
+        );
+        assert_eq!(run(&e, keep), keep);
+        assert!(norm(&run(&e, "EMPLOYEE_SID=S-1-5-21-1-2-3-500")).ends_with("=<HASHED_SID_X>"));
     }
 }

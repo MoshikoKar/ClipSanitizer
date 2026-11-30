@@ -11,6 +11,7 @@
     <div class="brand">
       <img src="icon.png" alt="" width="22" height="22">
       <span>Clip Sanitizer</span>
+      <span class="version" id="version"></span>
     </div>
     <div class="hint" id="hint">Select text anywhere and press <kbd id="hint-key">Ctrl+Alt+C</kbd></div>
     <button class="ghost" id="settings-btn" aria-expanded="false">Settings</button>
@@ -59,7 +60,7 @@
         <input id="filter" type="search" placeholder="Filter…">
       </div>
       <ul id="pattern-list"></ul>
-      <p class="load-msg" id="load-msg"></p>
+      <p class="load-msg"><span id="rule-summary"></span><br><span id="load-msg"></span></p>
     </aside>
 
     <section class="work">

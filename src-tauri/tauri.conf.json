@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Clip Sanitizer",
-  "version": "0.2.2",
   "identifier": "app.clipsanitizer",
   "build": {
     "frontendDist": "../ui"

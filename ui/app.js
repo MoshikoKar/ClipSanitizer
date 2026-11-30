@@ -23,11 +23,23 @@ function renderState(s) {
   $("patterns-file").value = s.patterns_file;
   $("patterns-file").placeholder = s.patterns_path;
   $("load-msg").textContent = s.load_message;
+  $("version").textContent = s.version ? `v${s.version}` : "";
   renderPatterns();
+}
+
+// Built-in vs custom rules, and how many actually run (enabled, and Strict-only rules only in Strict mode).
+function renderRuleSummary() {
+  const ps = state.patterns;
+  const builtin = ps.filter((p) => p.builtin).length;
+  const disabled = ps.filter((p) => !p.enabled).length;
+  const active = ps.filter((p) => p.enabled && (!p.strict_only || state.mode === "strict")).length;
+  $("rule-summary").textContent =
+    `${builtin} built-in + ${ps.length - builtin} custom rules · ${active} active` + (disabled ? ` · ${disabled} disabled` : "");
 }
 
 function renderPatterns() {
   if (!state) return;
+  renderRuleSummary();
   const q = $("filter").value.trim().toLowerCase();
   const list = $("pattern-list");
   list.replaceChildren();
@@ -43,6 +55,7 @@ function renderPatterns() {
     box.addEventListener("change", async () => {
       p.enabled = box.checked;
       li.className = p.enabled ? "" : "off";
+      renderRuleSummary();
       await invoke("set_pattern_enabled", { name: p.name, enabled: p.enabled });
     });
     const name = document.createElement("span");
