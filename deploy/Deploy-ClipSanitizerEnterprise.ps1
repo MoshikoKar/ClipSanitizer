@@ -272,10 +272,16 @@ function Invoke-PolicyVerify([string]$Tool, [string]$Path) {
     return Invoke-Native { & $Tool verify $Path --machine --json }
 }
 
+# Create a registry key only if it is missing. `New-Item -Force` on an EXISTING key deletes and recreates it,
+# dropping its values and subkeys (the trusted keys, revision floor, policy path).
+function Initialize-RegistryKey([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+}
+
 # ------------------------------------------------------------------------------------------------ actions
 
 function Invoke-SetTrust {
-    New-Item -Path $TrustKey -Force | Out-Null
+    Initialize-RegistryKey $TrustKey
     if ($RemoveKeyId) {
         if (Get-ItemProperty -LiteralPath $TrustKey -Name $RemoveKeyId -ErrorAction SilentlyContinue) {
             Remove-ItemProperty -LiteralPath $TrustKey -Name $RemoveKeyId
@@ -307,7 +313,7 @@ function Invoke-SetTrust {
         }
     }
     if ($RequiredPolicyId) {
-        New-Item -Path $PolicyKey -Force | Out-Null
+        Initialize-RegistryKey $PolicyKey
         New-ItemProperty -LiteralPath $PolicyKey -Name "RequiredPolicyId" -Value $RequiredPolicyId -PropertyType String -Force | Out-Null
         Write-Log "Required policy id set to '$RequiredPolicyId'"
     }
@@ -345,7 +351,7 @@ function Invoke-SetPolicy {
     Write-Log "Policy activated: $($check.Output -replace '\s+', ' ')"
     if ($SetRevisionFloor) {
         $info = $check.Output | ConvertFrom-Json
-        New-Item -Path $PolicyKey -Force | Out-Null
+        Initialize-RegistryKey $PolicyKey
         New-ItemProperty -LiteralPath $PolicyKey -Name "MinimumPolicyEpoch" -Value ([int]$info.revision_epoch) -PropertyType DWord -Force | Out-Null
         New-ItemProperty -LiteralPath $PolicyKey -Name "MinimumPolicyRevision" -Value ([long]$info.revision) -PropertyType QWord -Force | Out-Null
         Write-Log "Machine revision floor set to epoch $($info.revision_epoch) revision $($info.revision)"

@@ -109,7 +109,10 @@ Assert (Test-Path (Join-Path $inst.InstallDir "clipsan-policy.exe")) "policy too
 Assert ($inst.InstallDir -like "*Program Files*") "installed under Program Files"
 Assert ([bool](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "ClipSanitizer Enterprise" -ErrorAction SilentlyContinue)) "all-users autostart registered"
 Assert (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\ClipSanitizer Enterprise") "event log source registered"
-Assert ((Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys").$KeyId -ne $null) "trusted key provisioned"
+$trust = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys" -ErrorAction SilentlyContinue
+Assert ($trust -and $trust.$KeyId) "trusted key provisioned and still present after the revision floor was written"
+$floor = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise" -ErrorAction SilentlyContinue
+Assert ($floor -and $floor.MinimumPolicyRevision -eq 1) "machine revision floor written (revision 1)"
 Assert (Test-Path $PolicyFile) "policy deployed"
 
 $acl = Get-Acl -LiteralPath $DataDir
@@ -147,7 +150,8 @@ if ($UpgradeMsiPath) {
     $codes = @($wi.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $wi, @("{3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A}")))
     Assert ($codes.Count -eq 1) "exactly one Enterprise product registered after upgrade (major upgrade, not side-by-side)"
     Assert ((Get-FileHash $PolicyFile).Hash -eq $policyHash) "policy preserved across upgrade"
-    Assert ((Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys").$KeyId -ne $null) "trust key preserved across upgrade"
+    $trust = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys" -ErrorAction SilentlyContinue
+    Assert ($trust -and $trust.$KeyId) "trust key preserved across upgrade"
     $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath }
     Assert ($code -eq 12) "downgrade refused (exit $code)"
 }

@@ -92,7 +92,10 @@ not match its key is ignored and audited.
     -ExpectedFingerprint 5c1f...e9a2
 
 # Equivalent raw registry write (e.g. GPO Preferences / Intune remediation)
-New-Item -Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys" -Force | Out-Null
+# Create the key only if it is missing: `New-Item -Force` on an existing key deletes its values and
+# subkeys (all trusted keys, the revision floor).
+$k = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys"
+if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
 New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys" -Name "3f9a0c1d2e3b4a59" `
     -Value "<base64 public key>" -PropertyType String -Force | Out-Null
 ```
