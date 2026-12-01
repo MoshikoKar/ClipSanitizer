@@ -26,6 +26,9 @@ USAGE:
   clipsan-policy test <POLICY.json|SIGNED.json> --input <TEXT_FILE> [--output <FILE>]
   clipsan-policy fingerprint <PUBLIC.json>
   clipsan-policy machine-status [--json]
+  clipsan-policy build-msi --msi <ClipSanitizer-Enterprise-x64.msi> --policy <SIGNED.json> --public-key <PUBLIC.json>
+                           --out <ORGANIZATION.msi>
+  clipsan-policy provision --msi <PACKAGE.msi> --sha256 <HEX>      (run by the organisation MSI as SYSTEM)
   clipsan-policy version
 
 EXIT CODES:
@@ -352,6 +355,50 @@ fn cmd_machine_status(a: &Args) -> Res {
     Ok(())
 }
 
+/// Organisation MSI: the standard MSI plus an embedded signed policy and trusted key. Installing it is the
+/// whole deployment (no scripts). The policy is verified with the key before anything is written.
+fn cmd_build_msi(a: &Args) -> Res {
+    let need = |n: &str| a.opt(n).ok_or_else(|| Fail::Usage(format!("--{n} is required")));
+    let (msi, policy_file, key_file, out) = (need("msi")?, need("policy")?, need("public-key")?, need("out")?);
+    let key = signing::read_public_key(&read_text(key_file)?).map_err(Fail::Usage)?;
+    let bundle = clipsan_core::provision::Bundle {
+        format: 1,
+        policy: String::from_utf8(read(policy_file)?).map_err(|_| Fail::Usage("policy file is not UTF-8".into()))?,
+        public_key: key.public_base64(),
+    };
+    let (loaded, _) = clipsan_core::provision::verify_bundle(&bundle, &trust::MachineConfig::default(), VERSION, policy::now_unix())
+        .map_err(Fail::Invalid)?;
+    #[cfg(windows)]
+    {
+        clipsan_core::provision::build_msi(Path::new(msi), Path::new(out), &bundle).map_err(Fail::Usage)?;
+        println!("Wrote {out}: policy '{}' revision {} signed by key {} (install it like any MSI; no scripts needed)",
+                 loaded.policy.policy_id, loaded.policy.revision, loaded.key_id);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (msi, out, loaded);
+        Err(Fail::Usage("build-msi needs Windows (msi.dll)".into()))
+    }
+}
+
+/// Custom action of the organisation MSI (deferred, SYSTEM). Never prints policy contents.
+fn cmd_provision(a: &Args) -> Res {
+    let msi = a.opt("msi").ok_or_else(|| Fail::Usage("--msi is required".into()))?;
+    let sha = a.opt("sha256").ok_or_else(|| Fail::Usage("--sha256 is required".into()))?;
+    #[cfg(windows)]
+    {
+        let summary = clipsan_core::provision::provision_from_msi(Path::new(msi), sha, VERSION).map_err(Fail::NotUsable)?;
+        println!("ClipSanitizer provisioning: {summary}");
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (msi, sha);
+        Err(Fail::Usage("provision needs Windows".into()))
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = raw.first().cloned() else {
@@ -368,6 +415,8 @@ fn main() -> ExitCode {
         "test" => cmd_test(&a),
         "fingerprint" => cmd_fingerprint(&a),
         "machine-status" => cmd_machine_status(&a),
+        "build-msi" => cmd_build_msi(&a),
+        "provision" => cmd_provision(&a),
         "version" | "--version" => {
             println!("clipsan-policy {VERSION}");
             Ok(())

@@ -136,6 +136,16 @@
           </div>
           <span>Installer</span>
           <div><div id="msi-state" class="path"></div><button class="ghost small" id="pick-msi">Choose MSI...</button></div>
+          <span>Code signing</span>
+          <div>
+            <div id="sign-state"></div>
+            <div class="row">
+              <select id="sign-cert" hidden></select>
+              <button class="ghost small" id="sign-choose">Choose certificate...</button>
+            </div>
+            <input id="ts-url" class="ts" placeholder="Timestamp server (optional)" spellcheck="false"
+                   title="RFC 3161 timestamp server, e.g. http://timestamp.digicert.com - keeps signatures valid after the certificate expires">
+          </div>
           <span>Save to</span>
           <div><div id="out-state" class="path"></div><button class="ghost small" id="pick-out">Change...</button></div>
         </div>

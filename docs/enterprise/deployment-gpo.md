@@ -1,5 +1,27 @@
 # Deploying with Active Directory Group Policy
 
+## Simplest: assign the organisation MSI (recommended)
+
+The Policy Studio builds one `.msi` per policy revision (for example
+`ClipSanitizer-mind-policy-rev2.msi`). It installs the agent **and** applies the signed policy, the
+trusted key and the IT contact. No scripts, no Registry preferences, no certificates. It works where a
+GPO enforces the `AllSigned` PowerShell execution policy, because no PowerShell runs at all.
+
+1. Copy the `.msi` to a share that **Domain Computers** can read, for example
+   `\\fileserver\software\ClipSanitizer\`.
+2. Group Policy Management > right-click the OU with the servers and workstations > **Create a GPO in
+   this domain, and Link it here** > name it `ClipSanitizer`.
+3. Edit > *Computer Configuration > Policies > Software Settings > Software installation* > right-click
+   > **New > Package** > enter the **UNC path** (not a mapped drive) > **Assigned**.
+4. Computers install it at their next restart. The agent then shows *Organization policy active*.
+
+**Updates** (new rules or a new agent version): build a new package in the Studio, copy its `.msi` to the
+share, add it to the same GPO, and on the new package's **Upgrades** tab add the previous package with
+"Package can upgrade over the existing package". Computers upgrade in place at their next restart.
+
+The rest of this page describes the older, script-based method. You only need it if you cannot use the
+organisation MSI.
+
 Group Policy needs three separate mechanisms, because GPO software installation cannot run scripts or
 pass files:
 

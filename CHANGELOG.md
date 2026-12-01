@@ -23,6 +23,13 @@ All notable changes to Clip Sanitizer are documented in this file.
   HKLM so it is shown even in Policy Error
 - `clipsan-policy machine-status` reports `installed_version`, `enrolled` and `policy_studio_enabled`
 - CI: real upgrade test from the 0.3.0 release MSI (built from its own commit) to 0.3.1
+- Organisation MSI: the Policy Studio (and `clipsan-policy build-msi`) builds one `.msi` that installs the agent
+  and provisions the signed policy, trusted key, enrollment and IT contact in the same installation - no scripts,
+  so it deploys by GPO / Intune / Configuration Manager even where a GPO enforces AllSigned. Newer packages
+  upgrade in place, older ones are refused; the embedded data is hidden from installation logs
+- Optional Authenticode signing of the package's PowerShell scripts (Policy Studio > Code signing)
+- CI: parallel jobs with build caching, cancelled superseded runs, no CI for documentation-only changes, the
+  previous release MSI built once and cached
 
 ## [0.3.0] - 2026-11-30
 

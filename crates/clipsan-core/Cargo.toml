@@ -19,6 +19,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "z
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Com",
     "Win32_Security",
     "Win32_Security_Authorization",

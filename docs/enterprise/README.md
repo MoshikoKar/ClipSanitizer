@@ -7,6 +7,7 @@ policy** that IT deploys. Users cannot change it.
 | Guide | Covers |
 |---|---|
 | [policy-studio.md](policy-studio.md) | **Start here.** Build the policy in forms, test it, and create a ready-to-deploy package |
+| [code-signing.md](code-signing.md) | Signing the package scripts for networks whose GPO enforces the AllSigned execution policy |
 | [protection-states.md](protection-states.md) | Built-in Protection, Managed Protection and Policy Error: when each applies and why managed computers fail closed |
 | [installation.md](installation.md) | Requirements, silent install / upgrade / uninstall, MSI properties, exit codes, multi-user behaviour, moving from Personal |
 | [deployment-gpo.md](deployment-gpo.md) | Active Directory Group Policy |
@@ -95,8 +96,10 @@ drops back to the built-in rules ([protection-states.md](protection-states.md)).
 4. Fill in the organisation name and IT contact, adjust the rules, try them in **Test**.
 5. **Publish**: create the signing key (once, then **Back up**), choose the MSI, **Build deployment
    package**. You get a folder with the MSI, the signed `policy.json` and `Install.cmd`.
-6. **Install on this computer** to try it, then deploy the same folder with Intune, Configuration
-   Manager, GPO or your RMM tool: the command is `Install.cmd` (details in the folder's `README.txt`).
+6. **Install on this computer** to try it. Then deploy the package's single `.msi` like any MSI: GPO
+   Software installation, Intune, Configuration Manager, or double-click. It installs the agent **and**
+   the policy, with no scripts and no certificates, even where a GPO enforces `AllSigned`. The folder's
+   `README.txt` is a step-by-step guide for the help desk.
 
 Policy updates: change the draft in the Studio, build again (the revision goes up by itself), run the new
 folder's `Install.cmd` or `Update-Policy.cmd`. Running agents switch within seconds. See

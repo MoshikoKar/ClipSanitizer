@@ -6,8 +6,10 @@
     Exercises the real MSI through Deploy-ClipSanitizerEnterprise.ps1:
       clean install + trust + policy, ACL of the policy folder, enrollment, Policy Studio switch, idempotent
       re-run, tampered / rolled-back policy rejection, atomic policy update, status, upgrade (policy and trust
-      preserved), uninstall (policy kept), full cleanup, and - with -PreviousMsiPath - an upgrade from the
-      previous RELEASE (e.g. 0.3.0 -> 0.3.1) without uninstalling first. Exits non-zero if any assertion failed.
+      preserved), uninstall (policy kept), full cleanup, the script-free organisation MSI (install, same-version
+      policy upgrade, older revision refused), and - with -PreviousMsiPath - an upgrade from the previous
+      RELEASE (e.g. 0.3.0 -> 0.3.1) without uninstalling first. Exits non-zero if any assertion failed.
+      Without -UpgradeMsiPath, the "next version" MSI is made from -MsiPath by raising its ProductVersion.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$MsiPath,
@@ -68,15 +70,40 @@ function New-SignedPolicy([int]$Revision, [string]$Name, [switch]$Legacy) {
     return $signed
 }
 
-function Get-MsiVersion([string]$Path) {
+function Get-MsiVersion([string]$Path) { return Get-MsiProperty $Path "ProductVersion" }
+
+# Copy of an MSI with a higher ProductVersion (new product / package code): a real major upgrade without a rebuild.
+function New-NextVersionMsi([string]$Path, [string]$Out) {
+    $v = [version](Get-MsiVersion $Path)
+    $next = "{0}.{1}.{2}" -f $v.Major, $v.Minor, ($v.Build + 1)
+    Copy-Item -LiteralPath $Path -Destination $Out -Force
+    $wi = New-Object -ComObject WindowsInstaller.Installer
+    $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @($Out, 1))
+    foreach ($kv in @(@("ProductVersion", $next), @("ProductCode", ("{" + [guid]::NewGuid().ToString().ToUpper() + "}")))) {
+        $q = "UPDATE ``Property`` SET ``Value``='$($kv[1])' WHERE ``Property``='$($kv[0])'"
+        $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($q))
+        $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+        $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+    }
+    $si = $db.GetType().InvokeMember("SummaryInformation", "GetProperty", $null, $db, @(20))
+    $si.GetType().InvokeMember("Property", "SetProperty", $null, $si, @(9, ("{" + [guid]::NewGuid().ToString().ToUpper() + "}"))) | Out-Null
+    $si.GetType().InvokeMember("Persist", "InvokeMethod", $null, $si, $null) | Out-Null
+    $db.GetType().InvokeMember("Commit", "InvokeMethod", $null, $db, $null) | Out-Null
+    foreach ($o in $si, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    return $next
+}
+
+function Get-MsiProperty([string]$Path, [string]$Name) {
     $wi = New-Object -ComObject WindowsInstaller.Installer
     $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @($Path, 0))
-    $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"))
+    $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$Name'"))
     $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
     $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
-    $v = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, 1)
+    $v = $null
+    if ($rec) { $v = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, 1) }
     $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
-    foreach ($o in $rec, $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    foreach ($o in $rec, $view, $db, $wi) { if ($o) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) } }
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     return $v
 }
@@ -86,7 +113,10 @@ function Get-DeployStatus {
     $saved = $ErrorActionPreference; $ErrorActionPreference = "Continue"
     try { $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Deploy -Action Status -LogDir $LogDir 2>$null | Out-String }
     finally { $ErrorActionPreference = $saved }
-    return ($out | ConvertFrom-Json)
+    # The child's log lines are printed before the JSON document: keep only the JSON.
+    $start = ([regex]::Match($out, "(?m)^{")).Index; $end = $out.LastIndexOf("}")
+    if (-not ($out -match "(?m)^{") -or $end -le $start) { throw "Status printed no JSON: $out" }
+    return ($out.Substring($start, $end - $start + 1) | ConvertFrom-Json)
 }
 
 # machine-status from the INSTALLED policy tool (what the installed agent version sees).
@@ -96,6 +126,18 @@ function Get-MachineStatus {
 }
 
 $PolicyKey = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise"
+
+function Invoke-Msi([string]$Path, [string]$Name) {
+    $log = Join-Path $LogDir "msiexec-$Name.log"
+    $p = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$Path`"", "/qn", "/norestart", "/l*v", "`"$log`"") -Wait -PassThru
+    return $p.ExitCode
+}
+
+function Get-ActivePolicyRevision {
+    $st = Get-DeployStatus
+    if (-not $st.policy_valid) { return -1 }
+    return [int](($st.policy_verify | Out-String | ConvertFrom-Json).revision)
+}
 
 # ---------------------------------------------------------------- keys and policies
 $keyOut = & $PolicyTool keygen --out-dir (Join-Path $Work "keys") --comment "installer test" | Out-String
@@ -205,6 +247,11 @@ Assert ($code -eq 0) "Status reports installed + valid policy (exit $code)"
 Assert ($LASTEXITCODE -eq 0) "detection script detects the install"
 
 # ---------------------------------------------------------------- upgrade
+if (-not $UpgradeMsiPath) {
+    $UpgradeMsiPath = Join-Path $Work "next-version.msi"
+    $nextVersion = New-NextVersionMsi $MsiPath $UpgradeMsiPath
+    Write-Host "      next-version MSI $nextVersion made from $MsiPath"
+}
 if ($UpgradeMsiPath) {
     $policyHash = (Get-FileHash $PolicyFile).Hash
     $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $UpgradeMsiPath; RestartRunning = $true }
@@ -229,6 +276,36 @@ $code = Invoke-Deploy @{ Action = "Uninstall"; RemovePolicy = $true; RemoveTrust
 Assert ($code -eq 0) "cleanup uninstall (exit $code)"
 Assert (-not (Test-Path $DataDir)) "policy folder removed"
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise")) "trust keys, enrollment and support contact removed"
+
+# ---------------------------------------------------------------- organisation MSI: the whole deployment, no scripts
+$Org1 = Join-Path $Work "org-rev1.msi"
+$Org2 = Join-Path $Work "org-rev2.msi"
+& $PolicyTool build-msi --msi $MsiPath --policy $Rev1 --public-key $PublicKey --out $Org1 | Out-Host
+& $PolicyTool build-msi --msi $MsiPath --policy $Rev2 --public-key $PublicKey --out $Org2 | Out-Host
+Assert ((Test-Path $Org1) -and (Test-Path $Org2)) "clipsan-policy build-msi made the organisation MSIs"
+$code = Invoke-Msi $Org1 "org-rev1"
+Assert ($code -eq 0 -or $code -eq 3010) "organisation MSI (revision 1) installs with plain msiexec, no scripts (exit $code)"
+Assert ((Get-ActivePolicyRevision) -eq 1) "its policy (revision 1) is active and valid"
+Assert ((Get-ItemProperty "$PolicyKey\TrustedKeys" -ErrorAction SilentlyContinue).$KeyId) "its key is trusted"
+$pk = Get-ItemProperty $PolicyKey
+Assert ($pk.Enrolled -eq 1 -and $pk.RequiredPolicyId -eq "contoso-default" -and $pk.MinimumPolicyRevision -eq 1) "computer enrolled, policy id pinned, revision floor 1"
+Assert ((Get-ItemProperty "$PolicyKey\Support" -ErrorAction SilentlyContinue).Contact -eq "Contoso IT Service Desk") "support contact recorded"
+Assert ((Get-Acl -LiteralPath $DataDir).AreAccessRulesProtected -and
+        (Get-Acl -LiteralPath $DataDir).GetOwner([Security.Principal.SecurityIdentifier]).Value -in @("S-1-5-32-544", "S-1-5-18")) "policy folder protected and owned by Administrators"
+$secret = (Get-MsiProperty $Org1 "CS_PROVISION").Substring(0, 60)
+Assert (-not (Select-String -LiteralPath (Join-Path $LogDir "msiexec-org-rev1.log") -SimpleMatch $secret -Quiet)) "embedded policy data is hidden from the installation log"
+$code = Invoke-Msi $Org2 "org-rev2"
+Assert ($code -eq 0 -or $code -eq 3010) "newer organisation MSI (same agent version) upgrades in place (exit $code)"
+Assert ((Get-ActivePolicyRevision) -eq 2 -and (Get-ItemProperty $PolicyKey).MinimumPolicyRevision -eq 2) "revision 2 active, floor raised to 2"
+$wi = New-Object -ComObject WindowsInstaller.Installer
+$codes = @($wi.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $wi, @("{3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A}")))
+Assert ($codes.Count -eq 1) "still exactly one Enterprise product"
+$code = Invoke-Msi $Org1 "org-rev1-again"
+Assert ($code -ne 0 -and $code -ne 3010) "older organisation MSI refused (rollback protection, exit $code)"
+Assert ((Get-ActivePolicyRevision) -eq 2) "revision 2 still active after the refused rollback"
+$code = Invoke-Deploy @{ Action = "Uninstall"; RemovePolicy = $true; RemoveTrust = $true }
+Assert ($code -eq 0 -or $code -eq 3010) "organisation MSI removed with full cleanup (exit $code)"
+Assert (-not (Test-Path $PolicyKey) -and -not (Test-Path $DataDir)) "nothing left behind"
 
 # ---------------------------------------------------------------- upgrade from the previous release
 if ($PreviousMsiPath) {

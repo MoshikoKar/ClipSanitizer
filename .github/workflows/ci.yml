@@ -1,9 +1,23 @@
 name: CI
 
+# Fast by design:
+# - both jobs run in parallel and reuse compiled dependencies (rust-cache);
+# - a newer push to the same branch cancels the run still in progress;
+# - documentation-only changes do not run CI at all;
+# - the previous release's MSI (upgrade test) is built once and then restored from the cache, and the
+#   "next version" MSI is made by editing the built MSI instead of a second full build.
+
 on:
   push:
     branches: [main, "enterprise/**"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -16,6 +30,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test
 
       - name: Test (core, policy tool, Personal edition)
         run: cargo test --workspace
@@ -49,22 +68,28 @@ jobs:
           exit 0
 
   enterprise-installer:
-    # Real MSI on a real Windows machine: install, policy lifecycle, upgrade, uninstall.
+    # Real MSI on a real Windows machine: install, policy lifecycle, organisation MSI, upgrades, uninstall.
     runs-on: windows-latest
-    needs: test
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # the previous release's commit is built for the upgrade test
+          fetch-depth: 0   # the previous release's commit is built (once) for the upgrade test
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
+      - name: Cache Rust builds and the Tauri CLI
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: installer
 
-      - name: Build Enterprise MSI (current version)
+      - name: Install Tauri CLI (skipped when cached)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo-tauri -ErrorAction SilentlyContinue)) { cargo install tauri-cli --version "^2" --locked }
+
+      - name: Build Enterprise MSI
         shell: pwsh
         run: |
           .\build.ps1 -Edition Enterprise
@@ -79,18 +104,15 @@ jobs:
             if ($text.Contains($needle)) { throw "Enterprise binary contains updater string '$needle'" }
           }
 
-      - name: Build Enterprise MSI (next patch version, for the upgrade test)
-        shell: pwsh
-        run: |
-          $toml = Get-Content Cargo.toml -Raw
-          $m = [regex]::Match($toml, '(?m)^version = "(\d+)\.(\d+)\.(\d+)"')
-          $next = "{0}.{1}.{2}" -f $m.Groups[1].Value, $m.Groups[2].Value, ([int]$m.Groups[3].Value + 1)
-          ($toml -replace '(?m)^version = "\d+\.\d+\.\d+"', "version = `"$next`"") | Set-Content Cargo.toml -NoNewline
-          .\build.ps1 -Edition Enterprise
-          Copy-Item dist/ClipSanitizer-Enterprise-x64.msi "$env:RUNNER_TEMP/upgrade.msi"
-          git checkout -- Cargo.toml
+      - name: Previous release MSI (0.3.0 at 2045d0f) from cache
+        id: previous
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/previous.msi
+          key: enterprise-msi-0.3.0-2045d0f9466e0b4408acc786b6c70f99b2521163
 
-      - name: Build previous release MSI (0.3.0 at 2045d0f) for the release upgrade test
+      - name: Build previous release MSI (first run only)
+        if: steps.previous.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           git worktree add "$env:RUNNER_TEMP/previous" 2045d0f9466e0b4408acc786b6c70f99b2521163
@@ -103,7 +125,7 @@ jobs:
         shell: powershell
         run: |
           .\deploy\tests\Test-EnterpriseInstaller.ps1 -MsiPath "$env:RUNNER_TEMP\base.msi" `
-            -UpgradeMsiPath "$env:RUNNER_TEMP\upgrade.msi" -PreviousMsiPath "$env:RUNNER_TEMP\previous.msi" -PolicyTool "$PWD\target\release\clipsan-policy.exe" -LogDir "$env:RUNNER_TEMP\installer-logs"
+            -PreviousMsiPath "$env:RUNNER_TEMP\previous.msi" -PolicyTool "$PWD\target\release\clipsan-policy.exe" -LogDir "$env:RUNNER_TEMP\installer-logs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload installer logs

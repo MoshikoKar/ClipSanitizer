@@ -6,16 +6,19 @@
     1. Finds the uploaded ZIP (next to this script, in the current folder or in C:\temp).
     2. Makes sure C:\temp exists (creates it admin-only if missing) and is not writable by standard users.
     3. MOVES the ZIP into a new private folder C:\temp\ClipSanitizer-Deploy-<guid> and extracts it there.
-    4. Reads the pinned values (MSI SHA-256, key fingerprint, policy id) from the package's Install.cmd and
-       runs Deploy-ClipSanitizerEnterprise.ps1 with them. The deploy script is loaded as text, not run as a
-       .ps1 file, so it also works where an execution policy blocks unsigned script FILES.
-    5. Writes the deploy and msiexec logs to C:\temp\ClipSanitizer-Logs and removes the work folder.
+    4. Installs the package's organisation MSI silently (it installs the agent and applies the signed policy;
+       no other script runs).
+    5. Writes the msiexec log to C:\temp\ClipSanitizer-Logs and removes the work folder.
+
+    Execution policy: Vicarius stores this vScript as a .ps1 file, so where a GPO enforces AllSigned the vScript
+    itself must be signed (Policy Studio > Publish > Code signing; docs/enterprise/code-signing.md). If your
+    Vicarius can deploy an MSI directly, use the package's .msi instead and skip this script.
 
     Run as SYSTEM. Exit 0 = success (3010 "restart needed" is reported as success).
 #>
 $ErrorActionPreference = "Stop"
 
-$ZipName  = "ClipSanitizer-mind-policy-rev2.zip"    # the package to deploy
+$ZipName  = "ClipSanitizer-<policy-id>-rev<N>.zip"    # the package to deploy (set by the Policy Studio)
 $TempRoot = "C:\temp"
 $LogDir   = Join-Path $TempRoot "ClipSanitizer-Logs"
 $WorkDir  = $null
@@ -54,12 +57,6 @@ function Assert-SafeFolder([string]$Path, [int64]$Mask) {
             throw "$Path gives standard users too much control ($($ace.IdentityReference.Value): $($ace.FileSystemRights)). Restrict it to SYSTEM and Administrators first."
         }
     }
-}
-
-function Get-Pinned([string]$Text, [string]$Name, [string]$Pattern) {
-    $m = [regex]::Match($Text, "-$Name\s+($Pattern)(\s|\^|$)")
-    if (-not $m.Success) { throw "Install.cmd does not contain -$Name" }
-    return $m.Groups[1].Value
 }
 
 try {
@@ -103,39 +100,19 @@ try {
     Expand-Archive -LiteralPath $localZip -DestinationPath $extractDir -Force
     Log "Extracted to $extractDir"
 
-    $install = Get-ChildItem -LiteralPath $extractDir -Filter "Install.cmd" -File -Recurse | Select-Object -First 1
-    if (-not $install) { throw "Install.cmd not found in the package" }
-    $pkg = $install.DirectoryName
-    $files = @{
-        Msi    = Join-Path $pkg "ClipSanitizer-Enterprise-x64.msi"
-        Deploy = Join-Path $pkg "Deploy-ClipSanitizerEnterprise.ps1"
-        Policy = Join-Path $pkg "policy.json"
-        Key    = Join-Path $pkg "signing-key.public.json"
-    }
-    foreach ($f in $files.Values) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Required file missing: $(Split-Path -Leaf $f)" } }
-
-    # ---- the values Install.cmd pins (the MSI hash and key fingerprint are checked by the deploy script)
-    $cmdText  = [IO.File]::ReadAllText($install.FullName)
-    $msiHash  = Get-Pinned $cmdText "ExpectedMsiSha256" "[0-9A-Fa-f]{64}"
-    $keyPrint = Get-Pinned $cmdText "ExpectedFingerprint" "[0-9a-f]{64}"
-    $policyId = Get-Pinned $cmdText "RequiredPolicyId" "[a-z0-9][a-z0-9._-]{0,63}"
-    Log "Package: policy '$policyId', MSI SHA-256 $msiHash, key fingerprint $keyPrint"
-
-    # ---- run the deploy script, loaded as text (no .ps1 file execution), in a child PowerShell
-    $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
-    $command = "& ([scriptblock]::Create([IO.File]::ReadAllText($(& $q $files.Deploy)))) -Action Install " +
-               "-MsiPath $(& $q $files.Msi) -ExpectedMsiSha256 $msiHash " +
-               "-PublicKeyFile $(& $q $files.Key) -ExpectedFingerprint $keyPrint " +
-               "-PolicyFile $(& $q $files.Policy) -SetRevisionFloor -RequiredPolicyId $policyId -RestartRunning " +
-               "-LogDir $(& $q $LogDir); exit `$LASTEXITCODE"
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    Log "Installing (logs: $LogDir)"
-    $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList "-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded -Wait -PassThru -NoNewWindow
+    # ---- the organisation MSI at the top of the package installs the agent AND provisions the policy
+    $msi = Get-ChildItem -LiteralPath $extractDir -Filter "*.msi" -File -Recurse |
+        Where-Object { $_.Directory.Name -ne "Advanced" } | Select-Object -First 1
+    if (-not $msi) { throw "No .msi found in the package" }
+    $msiLog = Join-Path $LogDir ("msiexec-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    Log "Installing $($msi.Name) (log: $msiLog)"
+    $p = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" `
+        -ArgumentList @("/i", "`"$($msi.FullName)`"", "/qn", "/norestart", "/l*v", "`"$msiLog`"") -Wait -PassThru
     $ExitCode = $p.ExitCode
-    Log "Deploy script exit code: $ExitCode"
+    Log "msiexec exit code: $ExitCode"
     if ($ExitCode -eq 3010) { Log "Installed - a restart completes the file replacement"; $ExitCode = 0 }
-    if ($ExitCode -ne 0) { throw "Installation failed with exit code $ExitCode (see $LogDir\Deploy-ClipSanitizerEnterprise.log)" }
+    if ($ExitCode -eq 1618) { throw "Another installation is running on this computer; run the vScript again later" }
+    if ($ExitCode -ne 0) { throw "Installation failed with exit code $ExitCode (see $msiLog)" }
     Log "Deployment completed successfully"
 }
 catch {

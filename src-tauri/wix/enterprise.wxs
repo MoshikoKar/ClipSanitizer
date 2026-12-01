@@ -17,10 +17,20 @@
 
   The policy file and the trusted keys (HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise) are NOT
   owned by the MSI, so upgrades and repairs never remove or replace them.
+
+  Organisation MSI (built by the Policy Studio / clipsan-policy build-msi): the Property table also holds
+  CS_PROVISION (signed policy + trusted key, base64) and CS_PROVISION_SHA256. Then the deferred custom action
+  below runs "clipsan-policy.exe provision" as SYSTEM after the files are installed: it re-reads CS_PROVISION
+  from the installing package, checks it against the SHA-256 captured at the start, verifies the policy and
+  writes trust, enrollment, support contact, revision floor and the policy file. A refused policy (bad
+  signature, older revision, ...) fails the installation, which rolls back. The standard MSI has neither
+  property, so the action never runs. CS_PROVISION is hidden from installation logs.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Fragment>
     <Property Id="AUTOSTART" Value="1" Secure="yes" />
+    <!-- Hidden: the embedded policy data never appears in installation logs. -->
+    <Property Id="CS_PROVISION" Hidden="yes" />
 
     <DirectoryRef Id="TARGETDIR">
       <Directory Id="CommonAppDataFolder">
@@ -62,9 +72,16 @@
                   Value="&quot;[System64Folder]icacls.exe&quot; &quot;[CSEnterpriseData].&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /C /L /Q" />
     <CustomAction Id="CSSetDataAcl" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
 
+    <!-- Organisation MSI only: provision trust + policy (deferred, as SYSTEM, after the files exist). -->
+    <CustomAction Id="CSProvisionCmd" Property="CSProvision"
+                  Value="&quot;[INSTALLDIR]clipsan-policy.exe&quot; provision --msi &quot;[OriginalDatabase]&quot; --sha256 [CS_PROVISION_SHA256]" />
+    <CustomAction Id="CSProvision" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
+
     <InstallExecuteSequence>
       <Custom Action="CSSetDataAclCmd" After="CostFinalize">NOT REMOVE~="ALL"</Custom>
       <Custom Action="CSSetDataAcl" After="CreateFolders">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="CSProvisionCmd" After="CostFinalize">CS_PROVISION_SHA256 AND NOT REMOVE~="ALL"</Custom>
+      <Custom Action="CSProvision" Before="InstallFinalize">CS_PROVISION_SHA256 AND NOT REMOVE~="ALL"</Custom>
     </InstallExecuteSequence>
   </Fragment>
 </Wix>

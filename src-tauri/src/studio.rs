@@ -37,6 +37,12 @@ pub const MSI_NAME: &str = "ClipSanitizer-Enterprise-x64.msi";
 const PUBLIC_KEY_NAME: &str = "signing-key.public.json";
 const DEPLOY_SCRIPT: &str = include_str!("../../deploy/Deploy-ClipSanitizerEnterprise.ps1");
 const DETECT_SCRIPT: &str = include_str!("../../deploy/Detect-ClipSanitizerEnterprise.ps1");
+const VICARIUS_SCRIPT: &str = include_str!("../../deploy/vicarius/Install-ClipSanitizerPackage.ps1");
+pub const VICARIUS_NAME: &str = "Vicarius-Install.ps1";
+/// Package scripts that run as PowerShell files on endpoints (signed when a certificate is selected).
+const SIGNED_SCRIPTS: [&str; 3] = ["Deploy-ClipSanitizerEnterprise.ps1", "Detect-ClipSanitizerEnterprise.ps1", VICARIUS_NAME];
+/// Sub-folder for scripts and raw files; the package root holds only the organisation MSI and README.txt.
+pub const ADVANCED: &str = "Advanced";
 /// DPAPI entropy: another application running as the same user cannot decrypt the key by accident.
 const KEY_ENTROPY: &[u8] = b"ClipSanitizer Policy Studio signing key v1";
 
@@ -195,6 +201,11 @@ struct StudioSettings {
     msi_path: String,
     out_dir: String,
     last_build: Option<BuildInfo>,
+    /// Authenticode certificate (CurrentUser\My thumbprint) used to sign the package's PowerShell scripts.
+    signing_thumbprint: String,
+    signing_subject: String,
+    /// Optional RFC 3161 timestamp server; keeps signatures valid after the certificate expires.
+    timestamp_url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -209,6 +220,9 @@ pub struct BuildInfo {
     pub msi_sha256: String,
     pub files: Vec<String>,
     pub built: String,
+    /// Subject of the certificate that signed the package scripts ("" = not signed).
+    pub signed_by: String,
+    pub warnings: Vec<String>,
 }
 
 fn studio_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -470,7 +484,6 @@ pub fn build_package(draft: &Policy, key: &SigningKey, msi: &Path, msi_version: 
     if !msi.is_file() {
         return Err(format!("MSI not found: {}", msi.display()));
     }
-    let msi_sha256 = sha256_file(msi)?;
 
     std::fs::create_dir_all(out_root).map_err(|e| format!("Cannot create {}: {e}", out_root.display()))?;
     let name = format!("ClipSanitizer-{}-rev{}", p.policy_id, p.revision);
@@ -483,14 +496,19 @@ pub fn build_package(draft: &Policy, key: &SigningKey, msi: &Path, msi_version: 
     let partial = out_root.join(format!(".{name}.partial"));
     let _ = std::fs::remove_dir_all(&partial);
     std::fs::create_dir_all(&partial).map_err(|e| format!("Cannot create {}: {e}", partial.display()))?;
-    let result = write_package_files(&partial, &p, &signed, key, msi, &msi_sha256, msi_version, &info, now);
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&partial);
-        return Err(e);
-    }
+    let base_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let msi_sha256 = match write_package_files(&partial, &p, &signed, key, msi, msi_version, &info, now, &base_name) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(e);
+        }
+    };
     std::fs::rename(&partial, &dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     let mut files: Vec<String> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).collect();
+    files.extend(std::fs::read_dir(dir.join(ADVANCED)).map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| format!("{ADVANCED}\\{}", e.file_name().to_string_lossy()))));
     files.sort();
     Ok((p.clone(), BuildInfo {
         dir: dir.display().to_string(),
@@ -502,6 +520,7 @@ pub fn build_package(draft: &Policy, key: &SigningKey, msi: &Path, msi_version: 
         msi_sha256,
         files,
         built: format_utc(now),
+        ..Default::default()
     }))
 }
 
@@ -523,51 +542,65 @@ pub fn check_msi_compatible(msi_version: &str, p: &Policy) -> Result<(), String>
     Ok(())
 }
 
+/// Writes the package and returns the SHA-256 of its organisation MSI.
+/// Layout: `<name>.msi` + `README.txt` at the top (all most people need), scripts and raw files in `Advanced\`.
 #[allow(clippy::too_many_arguments)]
-fn write_package_files(dir: &Path, p: &Policy, signed: &str, key: &SigningKey, msi: &Path, msi_sha256: &str, msi_version: &str,
-                       info: &KeyInfo, now: i64) -> Result<(), String> {
-    let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).map_err(|e| format!("Cannot write {name}: {e}"));
-    std::fs::copy(msi, dir.join(MSI_NAME)).map_err(|e| format!("Cannot copy the MSI: {e}"))?;
-    if sha256_file(&dir.join(MSI_NAME))? != msi_sha256 {
-        return Err("The MSI changed while it was being copied; try again".into());
-    }
-    put("policy.json", signed)?;
-    put(PUBLIC_KEY_NAME, &signing::public_key_file(&key.verifying_key(), &format!("{} policy signing key", p.organization)))?;
-    put("Deploy-ClipSanitizerEnterprise.ps1", &crlf(DEPLOY_SCRIPT))?;
-    put("Detect-ClipSanitizerEnterprise.ps1", &crlf(&set_detect_version(DETECT_SCRIPT, msi_version)))?;
+fn write_package_files(dir: &Path, p: &Policy, signed: &str, key: &SigningKey, msi: &Path, msi_version: &str,
+                       info: &KeyInfo, now: i64, base_name: &str) -> Result<String, String> {
+    let msi_file = format!("{base_name}.msi");
+    let bundle = clipsan_core::provision::Bundle {
+        format: 1,
+        policy: signed.to_string(),
+        public_key: TrustedKey::from_bytes(key.verifying_key().as_bytes())?.public_base64(),
+    };
+    clipsan_core::provision::build_msi(msi, &dir.join(&msi_file), &bundle)?;
+    let msi_sha256 = sha256_file(&dir.join(&msi_file))?;
+    put(dir, "README.txt", &crlf(&readme(p, &msi_file, &msi_sha256, msi_version, info, now)))?;
+
+    let adv = dir.join(ADVANCED);
+    std::fs::create_dir(&adv).map_err(|e| format!("Cannot create {}: {e}", adv.display()))?;
+    put(&adv, "policy.json", signed)?;
+    put(&adv, PUBLIC_KEY_NAME, &signing::public_key_file(&key.verifying_key(), &format!("{} policy signing key", p.organization)))?;
+    put(&adv, "Deploy-ClipSanitizerEnterprise.ps1", &crlf(DEPLOY_SCRIPT))?;
+    put(&adv, "Detect-ClipSanitizerEnterprise.ps1", &crlf(&set_ps_string(DETECT_SCRIPT, "$MinimumVersion = \"", msi_version)))?;
+    put(&adv, VICARIUS_NAME, &crlf(&set_ps_string(VICARIUS_SCRIPT, "$ZipName  = \"", &format!("{base_name}.zip"))))?;
 
     let header = format!(
-        "@echo off\r\nrem Generated by ClipSanitizer Policy Studio {AGENT_VERSION} on {} for {} - policy {} revision {}.\r\n",
+        "@echo off\r\nrem Generated by ClipSanitizer Policy Studio {AGENT_VERSION} on {} for {} - policy {} revision {}.\r\n\
+         rem Optional: the {msi_file} one folder up does all of this by itself when installed.\r\n",
         format_utc(now), cmd_safe(&p.organization), p.policy_id, p.revision);
     let ps = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Deploy-ClipSanitizerEnterprise.ps1\"";
     let footer = |what: &str| format!(
         "set RC=%ERRORLEVEL%\r\nif /i \"%~1\"==\"/pause\" (echo. & echo ClipSanitizer {what} finished with exit code %RC% - see README.txt. & pause)\r\nexit /b %RC%\r\n");
-    put("Install.cmd", &format!(
+    put(&adv, "Install.cmd", &format!(
         "{header}rem Installs or upgrades the agent, trusts the signing key and activates policy.json. Safe to run again.\r\n\
-         rem Run as Administrator or as SYSTEM (Intune, Configuration Manager, RMM, GPO startup script).\r\n\
-         {ps} -Action Install -MsiPath \"%~dp0{MSI_NAME}\" -ExpectedMsiSha256 {msi_sha256} ^\r\n\
+         rem Run as Administrator or as SYSTEM.\r\n\
+         {ps} -Action Install -MsiPath \"%~dp0..\\{msi_file}\" -ExpectedMsiSha256 {msi_sha256} ^\r\n\
          \x20 -PublicKeyFile \"%~dp0{PUBLIC_KEY_NAME}\" -ExpectedFingerprint {} ^\r\n\
          \x20 -PolicyFile \"%~dp0policy.json\" -SetRevisionFloor -RequiredPolicyId {} -RestartRunning\r\n{}",
         info.fingerprint, p.policy_id, footer("setup")))?;
-    put("Update-Policy.cmd", &format!(
-        "{header}rem Activates policy.json on a computer where Install.cmd already ran (agents pick it up within seconds).\r\n\
-         rem Run as Administrator or as SYSTEM. Install.cmd does the same and more, and is also safe to re-run.\r\n\
+    put(&adv, "Update-Policy.cmd", &format!(
+        "{header}rem Activates policy.json on a computer that already has the agent (agents pick it up within seconds).\r\n\
+         rem Run as Administrator or as SYSTEM.\r\n\
          {ps} -Action SetPolicy -PolicyFile \"%~dp0policy.json\" -SetRevisionFloor\r\n{}", footer("policy update")))?;
-    put("Uninstall.cmd", &format!(
+    put(&adv, "Uninstall.cmd", &format!(
         "{header}rem Removes the agent, the policy and the trusted signing key from this computer.\r\n\
          rem Run as Administrator or as SYSTEM.\r\n\
          {ps} -Action Uninstall -RemovePolicy -RemoveTrust\r\n{}", footer("removal")))?;
-    put("README.txt", &crlf(&readme(p, msi_sha256, msi_version, info, now)))?;
-    Ok(())
+    Ok(msi_sha256)
 }
 
-fn set_detect_version(script: &str, version: &str) -> String {
-    let marker = "$MinimumVersion = \"";
+fn put(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    std::fs::write(dir.join(name), text).map_err(|e| format!("Cannot write {name}: {e}"))
+}
+
+/// Replace the string literal that follows `marker` (e.g. `$ZipName  = "`) with `value`.
+fn set_ps_string(script: &str, marker: &str, value: &str) -> String {
     match script.find(marker) {
         Some(i) => {
             let start = i + marker.len();
             match script[start..].find('"') {
-                Some(len) => format!("{}{}{}", &script[..start], version, &script[start + len..]),
+                Some(len) => format!("{}{}{}", &script[..start], value, &script[start + len..]),
                 None => script.to_string(),
             }
         }
@@ -575,133 +608,200 @@ fn set_detect_version(script: &str, version: &str) -> String {
     }
 }
 
-fn readme(p: &Policy, msi_sha256: &str, msi_version: &str, info: &KeyInfo, now: i64) -> String {
+// ----------------------------------------------------------------------------- Authenticode signing
+// For networks whose GPO enforces AllSigned: the package's PowerShell scripts are signed with the
+// organisation's code-signing certificate (Windows certificate store; the Studio never sees its private key).
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CertInfo {
+    pub thumbprint: String,
+    pub subject: String,
+    pub expires: String,
+}
+
+/// Run a PowerShell command (passed encoded: no quoting issues, and no script FILE, so it works under AllSigned).
+#[cfg(windows)]
+fn run_powershell(command: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let out = std::process::Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!("PowerShell failed: {} {}", String::from_utf8_lossy(&out.stderr).trim(), stdout))
+    }
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn valid_thumbprint(t: &str) -> bool {
+    t.len() == 40 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn valid_timestamp_url(u: &str) -> bool {
+    let l = u.to_ascii_lowercase();
+    u.is_empty() || ((l.starts_with("http://") || l.starts_with("https://")) && u.len() <= 200
+        && !u.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"' || c.is_control()))
+}
+
+/// Unexpired code-signing certificates with a private key in the current user's store.
+pub fn list_signing_certs() -> Result<Vec<CertInfo>, String> {
+    let out = run_powershell(
+        "$ErrorActionPreference = 'Stop'; \
+         $c = @(Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } | \
+         ForEach-Object { [pscustomobject]@{ thumbprint = $_.Thumbprint; subject = $_.Subject; expires = $_.NotAfter.ToString('yyyy-MM-dd') } }); \
+         ConvertTo-Json -Compress -InputObject $c")?;
+    if out.is_empty() {
+        return Ok(vec![]);
+    }
+    serde_json::from_str(&out).map_err(|e| format!("Unexpected certificate list: {e}"))
+}
+
+#[derive(Deserialize)]
+struct SignResult {
+    path: String,
+    status: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// Sign `files` with the certificate. Returns warnings (e.g. certificate not trusted on THIS computer).
+pub fn sign_files(files: &[PathBuf], thumbprint: &str, timestamp_url: &str) -> Result<Vec<String>, String> {
+    if !valid_thumbprint(thumbprint) {
+        return Err("Invalid certificate thumbprint".into());
+    }
+    if !valid_timestamp_url(timestamp_url) {
+        return Err("The timestamp server must be an http(s) URL".into());
+    }
+    let list = files.iter().map(|f| ps_quote(&f.display().to_string())).collect::<Vec<_>>().join(", ");
+    let ts = if timestamp_url.is_empty() { String::new() } else { format!(" -TimestampServer {}", ps_quote(timestamp_url)) };
+    let out = run_powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $cert = Get-Item -LiteralPath 'Cert:\\CurrentUser\\My\\{thumbprint}'; \
+         $r = foreach ($f in @({list})) {{ Set-AuthenticodeSignature -LiteralPath $f -Certificate $cert -HashAlgorithm SHA256{ts} }}; \
+         ConvertTo-Json -Compress -InputObject @($r | ForEach-Object {{ [pscustomobject]@{{ path = $_.Path; status = [string]$_.Status; message = $_.StatusMessage }} }})"))
+        .map_err(|e| format!("Signing failed: {e}"))?;
+    let results: Vec<SignResult> = serde_json::from_str(&out).map_err(|e| format!("Unexpected signing result: {e} ({out})"))?;
+    if results.len() != files.len() {
+        return Err(format!("Signing returned {} results for {} files", results.len(), files.len()));
+    }
+    let mut warnings = Vec::new();
+    for r in results {
+        match r.status.as_str() {
+            "Valid" => {}
+            // Signed, but this computer does not trust the chain yet: endpoints will, once the GPO deploys it.
+            "UnknownError" | "NotTrusted" => warnings.push(format!(
+                "{} is signed, but this computer does not trust the certificate ({}). Endpoints must have it in Trusted Root \
+                 Certification Authorities and Trusted Publishers.", Path::new(&r.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), r.message)),
+            other => return Err(format!("Could not sign {}: {other} {}", r.path, r.message)),
+        }
+    }
+    Ok(warnings)
+}
+
+fn readme(p: &Policy, msi_file: &str, msi_sha256: &str, msi_version: &str, info: &KeyInfo, now: i64) -> String {
     let contact = crate::managed::contact_hint(&p.support);
-    let next = p.revision + 1;
-    format!("ClipSanitizer Enterprise deployment package
-==========================================
+    format!("ClipSanitizer Enterprise - deployment package
+=============================================
 
 Organization : {org}
-Policy       : {name} ({id}), revision {rev}, {mode} mode
-Agent (MSI)  : {msi_version}   SHA-256 {msi_sha256}
-Signing key  : {key_id}   fingerprint {fp}
-Built        : {built} with Policy Studio {agent}
+Policy       : {name} ({id}), revision {rev}
+Agent        : {msi_version}
+Built        : {built} (Policy Studio {agent})
 User contact : {contact}
 
-This folder installs the ClipSanitizer Enterprise agent and activates the signed policy above.
-Everything in it is safe to copy to a file share or a deployment tool: it contains no secrets.
+
+THE ONLY FILE YOU NEED: {msi_file}
+------------------------------------------------------------
+It installs ClipSanitizer AND applies your organization's policy.
+No scripts, no PowerShell, no certificates - it works on every computer,
+including where Group Policy only allows signed PowerShell scripts.
 
 
-1. WHAT IS IN THIS FOLDER
--------------------------
-  Install.cmd                          Install or upgrade the agent, trust the signing key, activate
-                                       the policy. Use it for new computers, agent upgrades AND policy
-                                       updates. Safe to run again.
-  Update-Policy.cmd                    Only activate policy.json (computers that already ran Install.cmd).
-  Uninstall.cmd                        Remove the agent, the policy and the trusted key.
-  {msi_name}     The agent installer (do not rename: Install.cmd checks its SHA-256).
-  policy.json                          The signed policy. Agents refuse it if a single byte changes.
-  signing-key.public.json              Public half of your signing key (safe to share).
-  Deploy-ClipSanitizerEnterprise.ps1   The engine behind the .cmd files (exit codes listed inside).
-  Detect-ClipSanitizerEnterprise.ps1   Detection script for Intune / Configuration Manager.
-
-The PRIVATE signing key is NOT in this folder. It stays, encrypted, in the Policy Studio of the
-administrator who built the package. Keep a backup of it (Policy Studio > Publish > Back up...):
-every computer trusts only this key, so without it you cannot publish policy updates.
+1. INSTALL ON ONE COMPUTER
+   Double-click {msi_file} (you will be asked for administrator rights).
+   Silent:  msiexec /i \"{msi_file}\" /qn /norestart
 
 
-2. FIRST DEPLOYMENT
--------------------
-  One computer (test)      Right-click Install.cmd > Run as administrator.
-  Intune (Win32 app)       Wrap this folder with IntuneWinAppUtil (setup file: Install.cmd).
-                           Install command:   Install.cmd
-                           Uninstall command: Uninstall.cmd
-                           Install behavior:  System.  Detection: Detect-ClipSanitizerEnterprise.ps1
-                           Return codes: 0 success, 3010 soft reboot, 1618 retry.
-  Configuration Manager    Application, deployment type Script Installer: Install.cmd / Uninstall.cmd,
-                           detection script Detect-ClipSanitizerEnterprise.ps1, run as System.
-  GPO                      Copy the folder to a share readable by Domain Computers and add
-                           \\\\server\\share\\<folder>\\Install.cmd as a computer Startup script.
-  RMM (NinjaOne, Datto, Vicarius ...)  Copy the folder to the computer and run Install.cmd as SYSTEM.
+2. INSTALL ON MANY COMPUTERS (pick the tool you use)
 
-After Install.cmd the computer is MANAGED. The agent starts for every user at sign-in and shows
-\"Organization policy active - {name}, revision {rev}\".
+   Group Policy (servers and workstations in the domain)
+     a. Copy {msi_file} to a share that \"Domain Computers\" can read,
+        for example \\\\fileserver\\software\\ClipSanitizer\\
+     b. Group Policy Management > right-click the OU with the computers >
+        \"Create a GPO in this domain, and Link it here\" > name: ClipSanitizer
+     c. Edit > Computer Configuration > Policies > Software Settings >
+        Software installation > right-click > New > Package >
+        type the UNC path (\\\\fileserver\\...\\{msi_file}, NOT a drive letter) > Assigned
+     d. Computers install it at their next restart.
 
-
-3. UPDATING LATER
------------------
-You never uninstall first and never edit files in this folder. Every change starts the same way:
-
-  a) Open the Policy Studio on the IT computer that holds the signing key (see section 4).
-  b) Change the draft (it is still there from last time).
-  c) Click \"Build deployment package\". You get a NEW folder, revision {next}, {next_plus} ...
-     (the revision goes up by itself).
-  d) Deploy the new folder:
-
-     What changed                         Run on the computers         What happens
-     -----------------------------------  ---------------------------  ---------------------------------
-     Only the policy (rules, contact,     Update-Policy.cmd            policy.json is activated; running
-     user options), same agent version    (or Install.cmd)             agents switch within seconds - no
-                                                                       restart, no reinstall, no sign-out
-     New agent version (with or without   Install.cmd                  the MSI upgrades in place (no
-     policy changes)                                                   uninstall), then the policy is
-                                                                       activated; agents restart by
-                                                                       themselves
-
-     Simplest rule: always run Install.cmd from the newest folder - it handles both cases.
-
-  New agent version: first install the new MSI on the IT computer itself, then in the Studio click
-  \"Choose MSI...\" and select the new {msi_name}. The Studio refuses an MSI older than itself, so a
-  stale installer can never end up in a package.
+   Intune          Apps > Windows > Add > Line-of-business app > upload {msi_file}
+                   > Required, assigned to a device group.
+   Configuration   Application > Windows Installer (*.msi file) > {msi_file}
+   Manager         > deploy to a device collection.
+   Vicarius / any  Install command:   msiexec /i \"{msi_file}\" /qn /norestart
+   other tool      Uninstall command: msiexec /x \"{msi_file}\" /qn
+   that installs   Success exit codes: 0 and 3010 (3010 = restart pending).
+   an MSI
 
 
-4. OPENING THE POLICY STUDIO (IT computer only)
------------------------------------------------
-  Once, in an elevated PowerShell in the AdminKit folder (enables the Studio on THIS computer only;
-  never deploy this to other computers):
-      .\\deploy\\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio
-
-  Then, as a local administrator, either:
-      Tray icon > open the window > Details > Policy Studio
-  or, in PowerShell:
-      & \"C:\\Program Files\\ClipSanitizer Enterprise\\ClipSanitizerEnterprise.exe\" --studio
-  or, in cmd.exe:
-      \"C:\\Program Files\\ClipSanitizer Enterprise\\ClipSanitizerEnterprise.exe\" --studio
-
-  On other computers --studio only shows \"The Policy Studio is not enabled on this computer\".
+3. CHECK THAT IT WORKS
+   On a computer: open ClipSanitizer from the tray (system clock area).
+   It shows \"Organization policy active - {name}, revision {rev}\".
 
 
-5. RULES TO REMEMBER
---------------------
-  - Always build from the same Studio with the same signing key ({key_id}). Computers trust only it.
-  - Never edit policy.json by hand: any change breaks the signature and managed computers stop
-    sanitizing until a valid policy is deployed.
-  - Old packages cannot be re-applied: once revision {next} is active, revision {rev} is refused
-    (rollback protection). Always deploy the newest folder.
-  - Managed computers never fall back to weaker rules. If their policy is missing, expired, damaged
-    or rolled back they stop sanitizing (\"Policy Error\") and show the user whom to contact, until
-    a valid policy is deployed. Fix it by running the newest Install.cmd or Update-Policy.cmd.
-  - Computers that never received a package are not managed: they use the built-in rules.
-  - The signing key is protected by Windows (DPAPI) against other users and other computers, but
-    not against programs running as the administrator who owns it. Use a dedicated, clean admin
-    account for the Studio and keep the key backup offline.
+4. UPDATE LATER (new rules, new contact details, or a new ClipSanitizer version)
+   a. On the IT computer, open the Policy Studio, change what you need, click
+      \"Build deployment package\". You get a NEW folder and a new .msi (next revision).
+   b. Deploy the new .msi exactly like the first one. It upgrades in place -
+      never uninstall first. Running agents switch to the new rules within seconds.
+      Group Policy: add the new package to the same GPO, and on its \"Upgrades\"
+      tab add the previous package (\"Package can upgrade over the existing package\").
+   c. Always deploy the NEWEST package. An older one is refused (rollback protection).
 
 
-6. CHECKING A COMPUTER
-----------------------
-  Status (JSON; exit 0 = installed and policy valid):
-      powershell -ExecutionPolicy Bypass -File Deploy-ClipSanitizerEnterprise.ps1 -Action Status
-  Logs: C:\\Windows\\Logs\\ClipSanitizer   Agent audit log: in the agent window, Details.
+5. IMPORTANT
+   - Keep using the same Policy Studio and signing key ({key_id}) for every update.
+     Back up the key once (Policy Studio > Publish > Back up...). Without it you
+     cannot publish updates.
+   - After this package, a computer is MANAGED: if its policy is ever damaged or
+     removed it stops sanitizing and tells the user to contact IT, until a valid
+     package is installed again. It never quietly falls back to weaker rules.
+   - Removing the app (Apps & features, or msiexec /x) keeps the policy so a
+     reinstall works. For a complete removal run Advanced\\Uninstall.cmd as administrator.
 
 
-EXIT CODES (Install.cmd / Update-Policy.cmd / Uninstall.cmd)
-  0 success   3010 success, restart needed   1618 another installation running, retry
-  5 not elevated   10 MSI hash mismatch   11 msiexec failed (log in C:\\Windows\\Logs\\ClipSanitizer)
-  12 newer version installed   20 key fingerprint mismatch   30 policy rejected   40 not installed
+ADVANCED (optional): the Advanced folder
+------------------------------------------------------------
+For scripted deployments and troubleshooting. Not needed for the steps above.
+  Install.cmd / Update-Policy.cmd / Uninstall.cmd   scripted install, policy-only update, full removal
+  Deploy-ClipSanitizerEnterprise.ps1                 the script behind them (-Action Status for a health check)
+  Detect-ClipSanitizerEnterprise.ps1                 Intune / Configuration Manager detection script
+  Vicarius-Install.ps1                               vScript for a zipped copy of this folder
+  policy.json, signing-key.public.json               the signed policy and the public key inside the .msi
+These are PowerShell scripts: where Group Policy enforces \"AllSigned\", they run only
+if they were signed (Policy Studio > Publish > Code signing). The .msi needs none of this.
+
+Policy Studio on the IT computer (enable once, as administrator, in the AdminKit folder):
+    .\\deploy\\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio
+then:  & \"C:\\Program Files\\ClipSanitizer Enterprise\\ClipSanitizerEnterprise.exe\" --studio
+
+{msi_file} SHA-256: {msi_sha256}
+Signing key fingerprint: {fp}
 ",
-        org = p.organization, name = p.name, id = p.policy_id, rev = p.revision, mode = p.sanitization.mode.as_str(),
-        key_id = info.key_id, fp = info.fingerprint, built = format_utc(now), agent = AGENT_VERSION, msi_name = MSI_NAME,
-        next_plus = next + 1)
+        org = p.organization, name = p.name, id = p.policy_id, rev = p.revision,
+        key_id = info.key_id, fp = info.fingerprint, built = format_utc(now), agent = AGENT_VERSION)
 }
 
 // ----------------------------------------------------------------------------- view
@@ -728,6 +828,9 @@ pub struct StudioView {
     msi_problem: String,
     out_dir: String,
     last_build: Option<BuildInfo>,
+    signing_thumbprint: String,
+    signing_subject: String,
+    timestamp_url: String,
     agent_version: &'static str,
 }
 
@@ -781,6 +884,9 @@ fn view(app: &AppHandle, draft: Policy) -> StudioView {
         msi_path: settings.msi_path,
         out_dir: if settings.out_dir.is_empty() { default_out_dir(app) } else { settings.out_dir },
         last_build: settings.last_build,
+        signing_thumbprint: settings.signing_thumbprint,
+        signing_subject: settings.signing_subject,
+        timestamp_url: settings.timestamp_url,
         agent_version: AGENT_VERSION,
     }
 }
@@ -976,11 +1082,62 @@ pub async fn studio_build(window: tauri::WebviewWindow, app: AppHandle, draft: P
     let key = load_key(&app)?.ok_or("Create or import a signing key first")?;
     let out = if settings.out_dir.is_empty() { default_out_dir(&app) } else { settings.out_dir.clone() };
     let floor = trust::read_machine_config().floor;
-    let (built, info) = build_package(&draft, &key, &msi, &msi_version, Path::new(&out), floor, policy::now_unix())?;
+    let (built, mut info) = build_package(&draft, &key, &msi, &msi_version, Path::new(&out), floor, policy::now_unix())?;
+    if !settings.signing_thumbprint.is_empty() {
+        let dir = PathBuf::from(&info.dir);
+        let files: Vec<PathBuf> = SIGNED_SCRIPTS.iter().map(|n| dir.join(ADVANCED).join(n)).collect();
+        match sign_files(&files, &settings.signing_thumbprint, &settings.timestamp_url) {
+            Ok(warnings) => {
+                info.signed_by = settings.signing_subject.clone();
+                info.warnings = warnings;
+                let note = format!("\r\nCODE SIGNING\r\n------------\r\n  Advanced\\{} are signed by\r\n  {} ({}).\r\n  \
+                    Endpoints that enforce AllSigned must trust this certificate (docs/enterprise/code-signing.md).\r\n",
+                    SIGNED_SCRIPTS.join(", "), settings.signing_subject, settings.signing_thumbprint);
+                let readme = dir.join("README.txt");
+                let text = std::fs::read_to_string(&readme).unwrap_or_default();
+                std::fs::write(&readme, text + &note).map_err(|e| format!("Cannot update README.txt: {e}"))?;
+            }
+            Err(e) => {
+                // No half-signed package and no revision used up.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        }
+    }
     write_draft(&app, &built)?;
     settings.last_build = Some(info);
     write_settings(&app, &settings)?;
     Ok(view(&app, built))
+}
+
+#[tauri::command]
+pub async fn studio_list_certs(window: tauri::WebviewWindow) -> Result<Vec<CertInfo>, String> {
+    guard(&window)?;
+    list_signing_certs()
+}
+
+/// Choose the code-signing certificate ("" = do not sign) and optional timestamp server.
+#[tauri::command]
+pub async fn studio_set_signing(window: tauri::WebviewWindow, app: AppHandle, thumbprint: String, timestamp_url: String)
+    -> Result<StudioView, String> {
+    guard(&window)?;
+    let timestamp_url = timestamp_url.trim().to_string();
+    if !valid_timestamp_url(&timestamp_url) {
+        return Err("The timestamp server must be an http(s) URL, e.g. http://timestamp.digicert.com".into());
+    }
+    let mut s = read_settings(&app);
+    if thumbprint.is_empty() {
+        s.signing_thumbprint.clear();
+        s.signing_subject.clear();
+    } else {
+        let cert = list_signing_certs()?.into_iter().find(|c| c.thumbprint.eq_ignore_ascii_case(&thumbprint))
+            .ok_or("That certificate is not a valid code-signing certificate in your certificate store")?;
+        s.signing_thumbprint = cert.thumbprint;
+        s.signing_subject = cert.subject;
+    }
+    s.timestamp_url = timestamp_url;
+    write_settings(&app, &s)?;
+    Ok(view(&app, read_draft(&app)))
 }
 
 /// Open the last package folder in Explorer.
@@ -996,27 +1153,27 @@ pub async fn studio_show_package(window: tauri::WebviewWindow, app: AppHandle) -
 pub async fn studio_install_here(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
     guard(&window)?;
     let dir = read_settings(&app).last_build.map(|b| b.dir).filter(|d| Path::new(d).is_dir()).ok_or("No package has been built yet")?;
-    let script = Path::new(&dir).join("Install.cmd");
-    if !script.is_file() {
-        return Err(format!("{} is missing", script.display()));
-    }
-    run_elevated(&script, &dir)
+    let msi = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("msi")))
+        .ok_or_else(|| format!("No .msi in {dir}"))?;
+    run_installer(&msi, &dir)
 }
 
+/// Start the organisation MSI with the normal Windows Installer UI (it asks for administrator consent).
 #[cfg(windows)]
-fn run_elevated(script: &Path, dir: &str) -> Result<(), String> {
+fn run_installer(msi: &Path, dir: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (verb, file) = (wide("runas"), wide("cmd.exe"));
-    let params = wide(&format!("/d /c \"\"{}\" /pause\"", script.display()));
+    let (verb, file) = (wide("open"), wide("msiexec.exe"));
+    let params = wide(&format!("/i \"{}\"", msi.display()));
     let cwd = wide(dir);
     // SAFETY: all strings are NUL-terminated and outlive the call.
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), cwd.as_ptr(), SW_SHOWNORMAL) };
     if (r as isize) > 32 {
         Ok(())
     } else {
-        Err("Installation was not started (administrator consent was refused or is not available)".into())
+        Err("The installer could not be started".into())
     }
 }
 
@@ -1050,8 +1207,7 @@ mod tests {
     #[test]
     fn package_is_signed_verified_complete_and_has_no_private_key() {
         let root = temp("pkg");
-        let msi = root.join("source.msi");
-        std::fs::write(&msi, b"not really an msi").unwrap();
+        let msi = test_msi(&root);
         let key = SigningKey::from_bytes(&[9; 32]);
         let floor = RevisionMark { epoch: 0, revision: 4 };
         let (built, info) = build_package(&draft(), &key, &msi, AGENT_VERSION, &root.join("out"), floor, 1_796_083_200).unwrap();
@@ -1059,35 +1215,54 @@ mod tests {
         assert_eq!((built.revision, info.revision), (5, 5));
         assert_eq!(built.policy_id, "contoso-ltd-policy");
         let dir = PathBuf::from(&info.dir);
-        for f in ["Install.cmd", "Update-Policy.cmd", "Uninstall.cmd", "README.txt", "policy.json", PUBLIC_KEY_NAME, MSI_NAME,
-                  "Deploy-ClipSanitizerEnterprise.ps1", "Detect-ClipSanitizerEnterprise.ps1"] {
-            assert!(dir.join(f).is_file(), "{f} missing");
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let org_msi = dir.join(format!("{name}.msi"));
+        // The top level holds only what a help-desk technician needs.
+        let mut top: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        top.sort();
+        let mut want = vec![ADVANCED.to_string(), "README.txt".to_string(), format!("{name}.msi")];
+        want.sort();
+        assert_eq!(top, want);
+        let adv = dir.join(ADVANCED);
+        for f in ["Install.cmd", "Update-Policy.cmd", "Uninstall.cmd", "policy.json", PUBLIC_KEY_NAME,
+                  "Deploy-ClipSanitizerEnterprise.ps1", "Detect-ClipSanitizerEnterprise.ps1", VICARIUS_NAME] {
+            assert!(adv.join(f).is_file(), "{f} missing");
         }
-        // The signed policy loads with the public key from the package.
-        let public = signing::read_public_key(&std::fs::read_to_string(dir.join(PUBLIC_KEY_NAME)).unwrap()).unwrap();
+        // The organisation MSI carries exactly the signed policy and the public key, and verifies.
+        let data = clipsan_core::provision::msi_property(&org_msi, clipsan_core::provision::PROP_DATA).unwrap().unwrap();
+        let bundle = clipsan_core::provision::Bundle::decode(&data).unwrap();
+        assert_eq!(bundle.policy, std::fs::read_to_string(adv.join("policy.json")).unwrap());
+        let (loaded, _) = clipsan_core::provision::verify_bundle(&bundle, &MachineConfig::default(), AGENT_VERSION, 1_796_083_300).unwrap();
+        assert_eq!(loaded.policy.support.contact, "IT Service Desk");
+        // The signed policy also loads with the public key from the package.
+        let public = signing::read_public_key(&std::fs::read_to_string(adv.join(PUBLIC_KEY_NAME)).unwrap()).unwrap();
         assert_eq!(public.fingerprint(), info.fingerprint);
         let ctx = LoadContext { agent_version: AGENT_VERSION, now_unix: 1_796_083_300, recorded: None, machine_floor: floor,
                                 required_policy_id: Some("contoso-ltd-policy") };
-        let loaded = policy::load_signed(&std::fs::read(dir.join("policy.json")).unwrap(), &[public], &ctx, policy::reference_engine()).unwrap();
-        assert_eq!(loaded.policy.support.contact, "IT Service Desk");
-        // The install script pins exactly this MSI and key.
-        let install = std::fs::read_to_string(dir.join("Install.cmd")).unwrap();
+        policy::load_signed(&std::fs::read(adv.join("policy.json")).unwrap(), &[public], &ctx, policy::reference_engine()).unwrap();
+        // The scripted install pins exactly this MSI and key.
+        assert_eq!(info.msi_sha256, sha256_file(&org_msi).unwrap());
+        let install = std::fs::read_to_string(adv.join("Install.cmd")).unwrap();
         assert!(install.contains(&info.msi_sha256) && install.contains(&info.fingerprint) && install.contains("-RequiredPolicyId contoso-ltd-policy"));
+        assert!(install.contains(&format!("%~dp0..\\{name}.msi")));
         assert!(install.contains("\r\n") && !install.replace("\r\n", "").contains('\n'), "batch files must use CRLF");
-        assert!(std::fs::read_to_string(dir.join("Detect-ClipSanitizerEnterprise.ps1")).unwrap().contains(&format!("$MinimumVersion = \"{AGENT_VERSION}\"")));
-        // The README explains first deployment, updates and how to open the Studio.
+        assert!(std::fs::read_to_string(adv.join("Detect-ClipSanitizerEnterprise.ps1")).unwrap().contains(&format!("$MinimumVersion = \"{AGENT_VERSION}\"")));
+        let vs = std::fs::read_to_string(adv.join(VICARIUS_NAME)).unwrap();
+        assert!(vs.contains(&format!("$ZipName  = \"{name}.zip\"")), "vScript zip name");
+        // The README is a help-desk guide around the single MSI.
         let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
-        for needle in ["FIRST DEPLOYMENT", "UPDATING LATER", "Update-Policy.cmd", "-Action EnableStudio",
-                       "ClipSanitizerEnterprise.exe\" --studio", "revision 6", "IT Service Desk"] {
-            assert!(readme.contains(needle), "README lacks {needle}");
+        for needle in [format!("THE ONLY FILE YOU NEED: {name}.msi"), "Software installation".into(), "Line-of-business app".into(),
+                       format!("msiexec /i \"{name}.msi\" /qn /norestart"), "UPDATE LATER".into(), "-Action EnableStudio".into(),
+                       "ClipSanitizerEnterprise.exe\" --studio".into(), "revision 5".into(), "IT Service Desk".into()] {
+            assert!(readme.contains(&needle), "README lacks {needle}");
         }
         // Nothing in the package contains the private key.
         let secret = signing::private_key_file(&key, "");
         let seed_line = secret.lines().find(|l| l.contains("private_key")).unwrap().split('"').nth(3).unwrap().to_string();
-        for e in std::fs::read_dir(&dir).unwrap() {
-            let bytes = std::fs::read(e.unwrap().path()).unwrap();
-            let text = String::from_utf8_lossy(&bytes);
-            assert!(!text.contains(&seed_line) && !text.contains("ed25519-private"));
+        for f in [dir.join("README.txt"), org_msi.clone()].into_iter()
+            .chain(std::fs::read_dir(&adv).unwrap().map(|e| e.unwrap().path())) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains(&seed_line) && !text.contains("ed25519-private"), "{}", f.display());
         }
         // A second build never overwrites the first and moves the revision up again.
         let (again, info2) = build_package(&built, &key, &msi, AGENT_VERSION, &root.join("out"), floor, 1_796_083_400).unwrap();
@@ -1096,11 +1271,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn test_msi(root: &Path) -> PathBuf {
+        let msi = root.join("source.msi");
+        clipsan_core::provision::create_package(&msi, &[("ProductVersion", AGENT_VERSION), ("UpgradeCode", UPGRADE_CODE),
+            ("ProductCode", "{11111111-1111-4111-8111-111111111111}")]).unwrap();
+        msi
+    }
+
     #[test]
     fn invalid_drafts_produce_no_package() {
         let root = temp("bad");
-        let msi = root.join("source.msi");
-        std::fs::write(&msi, b"x").unwrap();
+        let msi = test_msi(&root);
         let mut p = draft();
         p.support.url = "javascript:alert(1)".into();
         let err = build_package(&p, &SigningKey::from_bytes(&[3; 32]), &msi, AGENT_VERSION, &root.join("out"), RevisionMark::default(), 1_796_083_200)
@@ -1113,8 +1294,7 @@ mod tests {
     #[test]
     fn stale_or_mismatched_installers_are_refused() {
         let root = temp("stale");
-        let msi = root.join("source.msi");
-        std::fs::write(&msi, b"x").unwrap();
+        let msi = test_msi(&root);
         let key = SigningKey::from_bytes(&[5; 32]);
         // An older MSI (e.g. 0.3.0) cannot carry a policy written by this Studio.
         let err = build_package(&draft(), &key, &msi, "0.3.0", &root.join("out"), RevisionMark::default(), 1_796_083_200).unwrap_err();
@@ -1151,6 +1331,37 @@ mod tests {
         std::fs::write(d.join("k"), b"x").unwrap();
         let out = std::process::Command::new("icacls").arg(d.join("k")).output().unwrap();
         assert!(!String::from_utf8_lossy(&out.stdout).contains("BUILTIN\\Users"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn signing_inputs_are_validated() {
+        assert!(valid_thumbprint("0123456789ABCDEF0123456789abcdef01234567"));
+        assert!(!valid_thumbprint("0123'; Remove-Item C:\\ -Recurse; '0123456789abcdef"));
+        assert!(valid_timestamp_url("") && valid_timestamp_url("http://timestamp.digicert.com"));
+        assert!(!valid_timestamp_url("http://x'; calc; '") && !valid_timestamp_url("file://c:/x"));
+        assert_eq!(ps_quote("C:\\it's"), "'C:\\it''s'");
+    }
+
+    /// Signs a real file with a throw-away self-signed code-signing certificate, then removes it.
+    #[cfg(windows)]
+    #[test]
+    fn package_scripts_can_be_signed() {
+        let thumb = run_powershell("(New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=ClipSanitizer test signing' \
+            -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(1)).Thumbprint").unwrap();
+        assert!(valid_thumbprint(&thumb), "{thumb}");
+        let d = temp("sign");
+        let f = d.join("t.ps1");
+        std::fs::write(&f, "Write-Output 'hello'\r\n").unwrap();
+        let r = sign_files(std::slice::from_ref(&f), &thumb, "");
+        let listed = list_signing_certs().unwrap().iter().any(|c| c.thumbprint == thumb);
+        let _ = run_powershell(&format!("Remove-Item -LiteralPath 'Cert:\\CurrentUser\\My\\{thumb}' -DeleteKey"));
+        let warnings = r.unwrap();
+        assert!(listed, "test certificate was not listed");
+        // Not trusted on this machine (self-signed, not in Trusted Root): signed, with a warning.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(std::fs::read_to_string(&f).unwrap().contains("# SIG # Begin signature block"));
+        assert!(sign_files(&[f], "not-a-thumbprint", "").is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -82,6 +82,8 @@ h3.sub { margin: 14px 0 8px; font-size: 13px; color: var(--muted); font-weight: 
 .kv .path { word-break: break-all; margin-bottom: 4px; }
 .kv .warn-text { color: var(--warn); }
 .kv .row { margin-top: 4px; }
+.kv select { max-width: 100%; height: 30px; font-size: 12px; }
+.kv input.ts { width: 100%; height: 30px; margin-top: 6px; font-size: 12px; }
 button.wide { width: 100%; }
 .ok-text { color: var(--ok); font-size: 13px; word-break: break-all; }
 .publish .msg { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
@@ -91,3 +93,4 @@ button.wide { width: 100%; }
   .form, .side { overflow: visible; padding: 14px 16px; }
   .fields.two, .prefs { grid-template-columns: 1fr; }
 }
+.kv .muted { color: var(--muted); }

@@ -930,7 +930,7 @@ fn main() {
         studio::studio_open, studio::studio_get, studio::studio_check, studio::studio_test, studio::studio_new,
         studio::studio_import, studio::studio_key_create, studio::studio_key_import, studio::studio_key_backup,
         studio::studio_pick_msi, studio::studio_pick_out, studio::studio_build, studio::studio_show_package,
-        studio::studio_install_here
+        studio::studio_install_here, studio::studio_list_certs, studio::studio_set_signing
     ]);
     builder
         .run(tauri::generate_context!())

@@ -58,6 +58,9 @@ you prepare the policy is also your first test machine.
      blocked until a compatible MSI is chosen. The Studio also looks for a compatible MSI on its own in
      Downloads, Desktop or Documents. A policy with an IT contact gets `min_agent_version` 0.3.1
      automatically.
+   - **Code signing** (networks whose GPO enforces `AllSigned`): **Choose certificate...** picks your
+     code-signing certificate, and the package's PowerShell scripts are then signed
+     ([code-signing.md](code-signing.md)).
    - **Build deployment package.** The revision goes up automatically. The signed policy is loaded once
      exactly as an agent would load it before anything is written. The folder appears under
      *Documents\ClipSanitizer Deployment* (or the folder you chose), for example
@@ -71,17 +74,29 @@ you prepare the policy is also your first test machine.
 
 ## The deployment package
 
+```text
+ClipSanitizer-mind-policy-rev2\
+    ClipSanitizer-mind-policy-rev2.msi   <- the only file most deployments need
+    README.txt                           <- step-by-step guide for the help desk
+    Advanced\                            <- optional scripts and raw files
+```
+
 | File | Purpose |
 |---|---|
-| `Install.cmd` | Installs or upgrades the agent, trusts your key (fingerprint-checked), activates the policy, sets the rollback floor, pins the policy ID, and restarts running agents. Safe to run again, so use it for new computers, upgrades **and** policy updates |
-| `Update-Policy.cmd` | Only activates `policy.json`, on computers that already ran `Install.cmd` |
-| `Uninstall.cmd` | Removes the agent, the policy and the trusted key |
-| `ClipSanitizer-Enterprise-x64.msi` | The agent; `Install.cmd` checks its SHA-256 |
-| `policy.json` | The signed policy. Agents refuse it if a single byte changes |
-| `signing-key.public.json` | The public half of your key (safe to share) |
-| `Deploy-ClipSanitizerEnterprise.ps1` | The script behind the `.cmd` files ([installation.md](installation.md) lists its exit codes) |
-| `Detect-ClipSanitizerEnterprise.ps1` | Detection for Intune / Configuration Manager, preset to the package's agent version |
-| `README.txt` | Organization, policy, revision, hashes, key fingerprint, per-tool instructions |
+| `<package>.msi` | **The organisation MSI.** It installs or upgrades the agent and, as part of the same installation, trusts your key, activates the signed policy, records the IT contact and marks the computer as managed. Deploy it like any MSI (GPO Software installation, Intune line-of-business app, Configuration Manager, double-click, `msiexec /i ... /qn`). It needs no PowerShell, so a GPO that enforces `AllSigned` does not matter. Newer packages upgrade older ones in place, and older ones are refused |
+| `README.txt` | Organization, policy, revision, and the install / update / check steps for each tool |
+| `Advanced\Install.cmd`, `Update-Policy.cmd`, `Uninstall.cmd` | Scripted install, policy-only update, complete removal (policy and trust too) |
+| `Advanced\Deploy-ClipSanitizerEnterprise.ps1` | The script behind the `.cmd` files (`-Action Status` for a health check) |
+| `Advanced\Detect-ClipSanitizerEnterprise.ps1` | Detection script for Intune / Configuration Manager |
+| `Advanced\Vicarius-Install.ps1` | vScript for a zipped copy of the folder (where Vicarius cannot deploy an MSI directly) |
+| `Advanced\policy.json`, `signing-key.public.json` | The signed policy and the public key, the same ones embedded in the `.msi` |
+
+How the organisation MSI applies the policy: the Studio embeds the signed policy and the public key in
+the MSI. During installation, a SYSTEM step runs the installed `clipsan-policy.exe provision`. It checks
+that the embedded data is exactly what the installation started with, verifies the signature, the
+revision (no rollback) and the policy ID, and only then writes the trust key, the enrollment marker, the
+revision floor, the IT contact and the policy file. If anything is wrong, the installation fails and
+rolls back. The embedded data is hidden from installation logs.
 
 The private key is never written to the package.
 

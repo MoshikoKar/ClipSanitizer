@@ -4,40 +4,38 @@ Vicarius runs PowerShell scripts on endpoints as **SYSTEM** through its agent. U
 `Deploy-ClipSanitizerEnterprise.ps1`: it is a single self-contained file, idempotent, and returns explicit
 exit codes that vScript reports as success or failure.
 
-## Recommended: deploy a Policy Studio package
+## Simplest: deploy the organisation MSI
 
-1. Zip the package folder the Policy Studio built (for example `ClipSanitizer-mind-policy-rev2.zip`) and
-   attach it to the vScript.
-2. Use [deploy/vicarius/Install-ClipSanitizerPackage.ps1](../../deploy/vicarius/Install-ClipSanitizerPackage.ps1)
-   as the vScript, with `$ZipName` set to the ZIP's name. It:
-   - creates `C:	emp` if it is missing (SYSTEM and Administrators only), or checks that an existing one
+If your Vicarius setup can deploy an application package (MSI), deploy the package's single `.msi`
+(for example `ClipSanitizer-mind-policy-rev2.msi`) with the install command
+`msiexec /i "ClipSanitizer-mind-policy-rev2.msi" /qn /norestart` (success: exit 0 or 3010). It installs
+the agent and the policy, and runs no PowerShell, so it is not affected by an `AllSigned` GPO.
+
+## Deploy with a vScript
+
+Every package the Policy Studio builds contains `Vicarius-Install.ps1`, a vScript preset to that package
+(source: [deploy/vicarius/Install-ClipSanitizerPackage.ps1](../../deploy/vicarius/Install-ClipSanitizerPackage.ps1)).
+
+1. Zip the package folder under its own name, for example `ClipSanitizer-mind-policy-rev2.zip`.
+2. Create the vScript from `Vicarius-Install.ps1` **unchanged**, attach the ZIP, and run it as SYSTEM.
+3. The script:
+   - creates `C:\temp` if it is missing (SYSTEM and Administrators only), or checks that an existing one
      is safe: not a link, owned by SYSTEM or Administrators, and no DeleteChild or permission rights for
      standard users;
-   - moves the ZIP out of the Vicarius folder into a new private `C:	emp\ClipSanitizer-Deploy-<guid>`,
-     extracts it there, and deletes that folder at the end;
-   - reads the pinned MSI hash, key fingerprint and policy ID from the package's `Install.cmd` and runs
-     the deploy script with them, writing logs to `C:	emp\ClipSanitizer-Logs` (nothing under `C:\Windows`);
-   - loads the deploy script as text rather than running it as a `.ps1` file, so it is not blocked by
-     an execution policy that rejects unsigned script files.
-3. Exit 0 means success (3010 "restart needed" is reported as success).
+   - moves the ZIP into a new private `C:\temp\ClipSanitizer-Deploy-<guid>`, extracts it there, and
+     deletes that folder at the end;
+   - checks the deploy script's Authenticode signature, then runs it with the MSI hash, key fingerprint
+     and policy ID pinned in the package's `Install.cmd`;
+   - writes logs to `C:\temp\ClipSanitizer-Logs` (nothing under `C:\Windows`).
+4. Exit 0 means success (3010 "restart needed" is reported as success).
 
-### "File ... .ps1 cannot be loaded ... is not digitally signed"
+### Networks with `MachinePolicy AllSigned`
 
-This error comes from PowerShell before your script runs. The Vicarius agent stores the vScript as a
-`.ps1` file (in `C:\Windows\SystemTemp`, which Vicarius chooses, not the script), and the endpoint's
-execution policy only allows signed script files. Check on the endpoint:
-
-```powershell
-Get-ExecutionPolicy -List
-```
-
-- `MachinePolicy` or `UserPolicy` = `AllSigned` means a GPO enforces signed scripts. Sign the vScript
-  with your organisation's code-signing certificate, or ask your GPO owner and Vicarius support how
-  vScripts are approved in your environment.
-- `LocalMachine` = `AllSigned` (no GPO): an administrator set it locally. Decide with your security team
-  whether vScripts should be signed or the local policy relaxed (for example, `RemoteSigned`).
-
-Once the vScript itself is allowed to start, everything it runs works under any execution policy.
+"File ... .ps1 cannot be loaded ... is not digitally signed" means a GPO requires signed PowerShell
+scripts, and the vScript (which the Vicarius agent stores as a `.ps1` file) is not signed. Nothing
+bypasses this. Sign the scripts: select your code-signing certificate in the Policy Studio, deploy that
+certificate to Trusted Root and Trusted Publishers by GPO, and use the signed `Vicarius-Install.ps1` from
+the package byte-for-byte. Step by step: [code-signing.md](code-signing.md).
 
 ## Files
 

@@ -332,6 +332,11 @@ function renderPublish() {
   $("msi-state").className = "path" + (view.msi_path && !view.msi_problem ? "" : " warn-text");
   if (view.msi_problem) $("msi-state").textContent = view.msi_problem;
   $("out-state").textContent = view.out_dir;
+  $("sign-state").textContent = view.signing_subject
+    ? `Scripts signed by ${view.signing_subject}`
+    : "Not signed - required where a GPO enforces AllSigned";
+  $("sign-state").className = view.signing_subject ? "" : "muted";
+  $("ts-url").value = view.timestamp_url || "";
   const b = view.last_build;
   $("build-result").hidden = !b;
   if (b) $("build-text").textContent = `Revision ${b.revision} built ${b.built.replace("T", " ").replace("Z", " UTC")} in ${b.dir}`;
@@ -411,14 +416,27 @@ $("key-backup").onclick = () => act($("key-backup"), "studio_key_backup", {}, (p
   if (path) msg(`Key saved to ${path}. Move it to a password manager or offline storage - anyone with this file can sign policies.`, "ok");
 });
 $("pick-msi").onclick = () => act($("pick-msi"), "studio_pick_msi", {});
+$("sign-choose").onclick = () => act($("sign-choose"), "studio_list_certs", {}, (certs) => {
+  const sel = $("sign-cert");
+  sel.replaceChildren(el("option", { value: "" }, "Do not sign"));
+  for (const c of certs) sel.append(el("option", { value: c.thumbprint }, `${c.subject} (expires ${c.expires})`));
+  sel.value = view.signing_thumbprint || "";
+  sel.hidden = false;
+  if (!certs.length) msg("No code-signing certificate with a private key was found in your certificate store (Current User > Personal). See docs/enterprise/code-signing.md.", "error");
+});
+$("sign-cert").onchange = () => act($("sign-cert"), "studio_set_signing", { thumbprint: $("sign-cert").value, timestampUrl: $("ts-url").value });
+$("ts-url").onchange = () => act($("ts-url"), "studio_set_signing", { thumbprint: view.signing_thumbprint || "", timestampUrl: $("ts-url").value });
 $("pick-out").onclick = () => act($("pick-out"), "studio_pick_out", {});
 $("build").onclick = () => act($("build"), "studio_build", { draft: clean() }, (v) => {
   apply(v);
-  msg("Package ready. Deploy the folder with Install.cmd (see README.txt inside).", "ok");
+  const b = v.last_build || {};
+  const signed = b.signed_by ? ` Scripts signed by ${b.signed_by}.` : "";
+  msg("Package ready: deploy the .msi in the new folder like any MSI (GPO, Intune, double-click). README.txt explains every option." + signed +
+      (b.warnings && b.warnings.length ? "\n" + b.warnings.join("\n") : ""), b.warnings && b.warnings.length ? "" : "ok");
 });
 $("show-package").onclick = () => act($("show-package"), "studio_show_package", {}, () => {});
 $("install-here").onclick = () => act($("install-here"), "studio_install_here", {}, () =>
-  msg("Setup is running in the window that opened. This computer's agent switches to the new policy as soon as it finishes.", "ok"));
+  msg("The installer is running. When it finishes, this computer's agent uses the new policy.", "ok"));
 
 (async function load(attempt = 0) {
   try {
