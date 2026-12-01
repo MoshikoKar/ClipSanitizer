@@ -359,8 +359,15 @@ fn large_input_with_policy_stays_bounded() {
     let e = build_engine(&p, neutral()).unwrap();
     let start = std::time::Instant::now();
     let r = e.sanitize(&src, b"s");
+    let with_policy = start.elapsed().as_secs_f64();
     assert!(!r.incomplete, "{:?}", r.warnings);
-    assert!(start.elapsed().as_secs_f64() < 30.0);
+    // Relative to the built-in rules on the same input and machine (an absolute limit is flaky on
+    // shared CI runners running debug builds in parallel).
+    let base = neutral();
+    let start = std::time::Instant::now();
+    base.sanitize(&src, b"s");
+    let baseline = start.elapsed().as_secs_f64();
+    assert!(with_policy < baseline * 3.0 + 2.0, "policy {with_policy:.2}s vs built-ins {baseline:.2}s");
 }
 
 #[test]
@@ -466,12 +473,16 @@ fn long_space_runs_in_env_values_stay_linear() {
     // bounded by the backtrack limit, so the agent hung with the raw selection on the clipboard.
     let e = neutral();
     for tail in ["y", "NEXT_KEY=1"] {
-        let text = format!("PASSWORD=x{}{tail}", " ".repeat(200_000));
-        let start = std::time::Instant::now();
-        let r = e.sanitize(&text, b"s");
-        let ms = start.elapsed().as_millis();
-        assert!(ms < 5_000, "took {ms} ms");
-        assert!(!r.text.starts_with("PASSWORD=x"), "value not redacted");
+        // Growth, not absolute time (CI runners vary): 4x the input must cost about 4x, not 16x.
+        let time = |spaces: usize| {
+            let text = format!("PASSWORD=x{}{tail}", " ".repeat(spaces));
+            let start = std::time::Instant::now();
+            let r = e.sanitize(&text, b"s");
+            assert!(!r.text.starts_with("PASSWORD=x"), "value not redacted");
+            start.elapsed().as_secs_f64()
+        };
+        let (small, large) = (time(50_000), time(200_000));
+        assert!(large < small * 8.0 + 0.5, "50k spaces {small:.3}s, 200k spaces {large:.3}s: not linear");
     }
     // Same semantics as before: the value stops before a following KEY= and drops trailing spaces.
     assert_eq!(run(&e, "LOG_LEVEL=debug  APP_ENV=prod"), "LOG_LEVEL=debug  APP_ENV=prod");
