@@ -30,10 +30,22 @@ Re-measured on 2026-12-01 after the production-readiness fixes (Unicode space se
 
 The default policy runs the same rules as Personal, and its overhead is within measurement noise. Strict
 mode and extra organisation rules cost what the extra rules cost: each additional rule is one more scan
-of the text. Typical clipboard content (a few KB) is sanitized in well under 100 ms. Compared with the
-2026-11-30 run (fixture 55.3 ms, engine build 182 ms), both editions are slower by the same amount
-(about 7% sanitize, 31% engine build); part of this is the Unicode-aware separator classes, part
-machine load, and the two were not separated.
+of the text. Typical clipboard content (a few KB) is sanitized in well under 100 ms.
+
+**Effect of the 0.3.0 security fixes.** The table above is about 7% slower than the 2026-11-30 run (fixture
+55.3 ms). An interleaved A/B test on one machine (4 rounds; A = 0.3.0, B = A with the Unicode space
+classes reverted to `[ \t]`, C = B with the old quadratic `KEY=value` pattern) separated the causes:
+
+| | Engine build (once per start / policy load) | Fixture sanitize (median of 41) | 220 KB |
+|---|---:|---:|---:|
+| A: 0.3.0 | 217-238 ms | 56.1-57.6 ms | 996-1049 ms |
+| B: without Unicode spaces | 190-225 ms | 56.4-58.1 ms | 990-1040 ms |
+| C: B + old `KEY=value` pattern | 186-200 ms | 56.3-56.7 ms | 1006-1078 ms |
+
+(First-round warm-up outlier for A, 64 ms / 1136 ms, excluded.) Sanitize latency is unchanged within
+noise: the 7% was benchmark variance (machine load). The fixes add a one-off ~25-45 ms to building
+the engine at start-up and on a policy change. They close a credential leak (no-break spaces) and an
+unbounded hang, so they are kept.
 
 ## Policy load (median of 20)
 

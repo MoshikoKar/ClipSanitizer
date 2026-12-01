@@ -45,6 +45,8 @@ jobs:
             ./target/debug/clipsan-policy.exe validate $f.FullName | Out-Null
             if ($LASTEXITCODE -eq 0) { throw "$($f.Name) unexpectedly passed validation" }
           }
+          # The runner's pwsh wrapper exits with the last native exit code (1 from the last expected rejection).
+          exit 0
 
   enterprise-installer:
     # Real MSI on a real Windows machine: install, policy lifecycle, upgrade, uninstall.
