@@ -6,9 +6,14 @@ The window's status bar (Enterprise only) separates the states that matter:
 
 | Shown | Meaning |
 |---|---|
-| **Sanitizer operational** (green) + policy name, revision, mode | Policy verified, sanitizing enabled |
+| **Organization policy active** (green) + policy name, revision, mode | Policy verified and enforced |
 | **Policy valid · update rejected** (amber) | A new policy file was rejected; the previous valid one is still enforced |
-| **Sanitizing disabled** (red) + reason | No valid policy: nothing is sanitized or copied |
+| **Built-in protection** (neutral) "No organization policy installed" | Never-provisioned computer (bare MSI install): the default rules apply. Deploy a policy package to manage it |
+| **Built-in protection** (amber) + reason | Never-provisioned computer with a policy file it cannot use (for example, the file was copied without `Install.cmd`, so no key is trusted): the default rules apply |
+| **Sanitizing disabled** (red) + reason + IT contact | **Policy Error**: a managed computer without a valid policy (missing, expired, tampered, untrusted key, rollback). Nothing is sanitized until a valid policy is deployed. See [protection-states.md](protection-states.md) |
+| *Policy Studio is not enabled on this computer* | Expected on endpoints. On the IT workstation: `Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio` (elevated) |
+| *available only to members of the local Administrators group* | The Studio is for administrators; sign in with an administrator account |
+| Studio: *installer ... older than this Policy Studio* | Choose the MSI of the same (or a newer) version as the agent running the Studio |
 | Header: *Hotkey not registered* | Another app owns the key combination; the window still works |
 | Warning: *ClipSanitizer Personal is also running* | Quit Personal from its tray icon |
 | Notice: *Version x.y.z has been installed ... becomes active when you sign out* | An MSI upgrade replaced the files while this instance kept running (msiexec exit 3010). Sign out / restart, or run `-Action Restart` |

@@ -148,6 +148,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .managed { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--ok-bg); }
 .managed.warn { background: var(--warn-bg); }
 .managed.bad { background: var(--bad-bg); }
+.managed.neutral { background: var(--panel); }
+.managed.neutral .pill { color: var(--accent); }
 .managed-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .managed .spacer { flex: 1; }
 .pill { font-size: 12px; font-weight: 700; padding: 2px 10px; border-radius: 999px; color: var(--ok); border: 1px solid currentColor; }
@@ -160,6 +162,9 @@ main { flex: 1; min-height: 0; display: flex; }
 .m-details { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 8px 0 2px; font-size: 12px; }
 .m-details dt { color: var(--muted); }
 .m-details dd { margin: 0; word-break: break-all; }
+.m-contact { margin: 4px 0 0; font-weight: 600; user-select: text; }
+.m-admin { margin: 6px 0 2px; font-size: 12px; color: var(--muted); }
+button.small { padding: 2px 10px; font-size: 12px; }
 .managed-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; }
 .settings select:disabled, .settings input:disabled { opacity: .65; cursor: not-allowed; }
 #pattern-list li input:disabled { cursor: default; }

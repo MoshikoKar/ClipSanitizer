@@ -7,7 +7,7 @@
   "revision": 1,
   "revision_epoch": 0,
   "created": "2026-11-30T00:00:00Z",
-  "min_agent_version": "0.3.0",
+  "min_agent_version": "0.3.1",
   "sanitization": {
     "mode": "standard",
     "disabled_builtin_rules": []
@@ -24,6 +24,13 @@
     "allow_clipboard_fallback": true,
     "allow_pause": true,
     "max_input_bytes": 8388608
+  },
+  "support": {
+    "contact": "Contoso IT Service Desk",
+    "email": "servicedesk@contoso.example",
+    "phone": "+1 555 0100 ext. 4357",
+    "url": "https://servicedesk.contoso.example/clipsanitizer",
+    "message": "Open a ticket in the 'Security tools' category to request a rule change."
   },
   "metadata": {
     "owner": "IT Security",

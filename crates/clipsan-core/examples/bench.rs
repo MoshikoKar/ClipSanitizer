@@ -74,7 +74,7 @@ fn main() {
     for name in ["minimal.json", "default-enterprise.json", "strict-enterprise.json", "employee-ids.json", "version-exclusions.json"] {
         let bytes = std::fs::read(repo.join("policies/examples").join(name)).unwrap();
         let signed = signing::sign(&bytes, &key);
-        let ctx = LoadContext { agent_version: "0.3.0", now_unix: policy::now_unix(), recorded: None,
+        let ctx = LoadContext { agent_version: "0.3.1", now_unix: policy::now_unix(), recorded: None,
                                 machine_floor: RevisionMark::default(), required_policy_id: None };
         let verify_only = time(20, || { std::hint::black_box(signing::verify(signed.as_bytes(), &trusted).unwrap()); });
         let full = time(20, || {

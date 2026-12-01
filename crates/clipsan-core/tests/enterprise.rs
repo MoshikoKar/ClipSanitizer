@@ -10,7 +10,7 @@ use clipsan_core::signing::{self, TrustedKey};
 use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
 
-const AGENT: &str = "0.3.0";
+const AGENT: &str = "0.3.1";
 const NOW: i64 = 1_796_083_200; // 2026-12-01T00:00:00Z
 
 fn repo() -> PathBuf {
@@ -521,4 +521,46 @@ fn mandatory_rules_must_be_enforceable_on_every_computer() {
     // Even unvalidated, a missing mandatory rule fails the load instead of being skipped.
     let p = parse(policy_json(r#", "mandatory_rules": ["Username"]"#).as_bytes()).unwrap();
     assert!(build_engine(&p, Engine::with_defaults("jd", "PC", "")).is_err());
+}
+
+// ----------------------------------------------------------------------------- built-in baseline & support
+
+#[test]
+fn builtin_baseline_is_valid_and_matches_the_personal_defaults() {
+    let base = policy::builtin_baseline();
+    let report = validate(&base, &ValidationOptions { agent_version: Some(AGENT), check_examples: true });
+    assert!(report.ok(), "{:?}", report.lines());
+    let engine = build_engine(&base, Engine::default()).unwrap();
+    let personal = Engine::default();
+    // Same rules, same enabled state as a fresh Personal install; credentials are additionally mandatory.
+    let names = |e: &Engine| e.patterns().iter().map(|p| (p.name.clone(), p.enabled)).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names(&engine), names(&personal));
+    for p in engine.patterns().iter().filter(|p| MANDATORY_BUILTINS.contains(&p.name.as_str())) {
+        assert_eq!(p.tier, Tier::Mandatory, "{} must be mandatory in the baseline", p.name);
+    }
+    let out = run(&engine, "DB_PASSWORD=S3cretPw!x and mail alice@example.com");
+    assert!(!out.contains("S3cretPw!x") && !out.contains("alice@example.com"), "{out}");
+}
+
+#[test]
+fn support_section_round_trips_and_is_validated() {
+    let ok = parse(policy_json(r#", "support": {"contact": "IT Service Desk", "email": "help@example.com",
+        "phone": "+1 555 0100", "url": "https://help.example.com/x", "message": "Open a ticket"}"#).as_bytes()).unwrap();
+    assert!(validate(&ok, &ValidationOptions { agent_version: None, check_examples: false }).ok());
+    assert_eq!(ok.support.contact, "IT Service Desk");
+    // Serialising keeps the section; an empty section is omitted (old tooling sees the same JSON).
+    assert!(serde_json::to_string(&ok).unwrap().contains("\"support\""));
+    assert!(!serde_json::to_string(&parse(policy_json("").as_bytes()).unwrap()).unwrap().contains("support"));
+
+    for bad in [r#""email": "no-at-sign""#, r#""url": "javascript:alert(1)""#, r#""url": "file://c:/x""#,
+                r#""message": "two\nlines""#] {
+        let p = parse(policy_json(&format!(r#", "support": {{{bad}}}"#)).as_bytes()).unwrap();
+        let r = validate(&p, &ValidationOptions { agent_version: None, check_examples: false });
+        assert!(r.errors.iter().any(|i| i.path.starts_with("support.")), "{bad} should be rejected: {:?}", r.lines());
+    }
+    assert_eq!(kind_of_parse(r#", "support": {"pager": "x"}"#), LoadErrorKind::Invalid);
+}
+
+fn kind_of_parse(extra: &str) -> LoadErrorKind {
+    parse(policy_json(extra).as_bytes()).err().map(|e| e.kind).expect("unknown support field must be rejected")
 }

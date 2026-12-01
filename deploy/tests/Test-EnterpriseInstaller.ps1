@@ -4,13 +4,16 @@
 
 .DESCRIPTION
     Exercises the real MSI through Deploy-ClipSanitizerEnterprise.ps1:
-      clean install + trust + policy, ACL of the policy folder, idempotent re-run, tampered / rolled-back policy
-      rejection, atomic policy update, status, upgrade (policy and trust preserved), uninstall (policy kept),
-      full cleanup. Exits non-zero on the first failed assertion.
+      clean install + trust + policy, ACL of the policy folder, enrollment, Policy Studio switch, idempotent
+      re-run, tampered / rolled-back policy rejection, atomic policy update, status, upgrade (policy and trust
+      preserved), uninstall (policy kept), full cleanup, and - with -PreviousMsiPath - an upgrade from the
+      previous RELEASE (e.g. 0.3.0 -> 0.3.1) without uninstalling first. Exits non-zero if any assertion failed.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$MsiPath,
     [string]$UpgradeMsiPath,
+    # MSI of the previous release, built from its own commit (CI: 0.3.0 at 2045d0f).
+    [string]$PreviousMsiPath,
     [Parameter(Mandatory = $true)][string]$PolicyTool,
     [string]$LogDir
 )
@@ -48,10 +51,15 @@ function Invoke-Deploy([hashtable]$Params) {
     return $code
 }
 
-function New-SignedPolicy([int]$Revision, [string]$Name) {
+function New-SignedPolicy([int]$Revision, [string]$Name, [switch]$Legacy) {
     $src = Get-Content -LiteralPath (Join-Path $Repo "policies\examples\default-enterprise.json") -Raw | ConvertFrom-Json
     $src.revision = $Revision
     $src.PSObject.Properties.Remove('$schema')
+    if ($Legacy) {
+        # Only fields the previous release (0.3.0) understands.
+        $src.PSObject.Properties.Remove('support')
+        $src.min_agent_version = "0.3.0"
+    }
     $plain = Join-Path $Work "$Name.json"
     [IO.File]::WriteAllText($plain, ($src | ConvertTo-Json -Depth 10))
     $signed = Join-Path $Work "$Name.signed.json"
@@ -59,6 +67,35 @@ function New-SignedPolicy([int]$Revision, [string]$Name) {
     if ($LASTEXITCODE -ne 0) { throw "signing $Name failed" }
     return $signed
 }
+
+function Get-MsiVersion([string]$Path) {
+    $wi = New-Object -ComObject WindowsInstaller.Installer
+    $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @($Path, 0))
+    $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"))
+    $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+    $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+    $v = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, 1)
+    $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+    foreach ($o in $rec, $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    return $v
+}
+
+# Status JSON from the deploy script (exit code ignored).
+function Get-DeployStatus {
+    $saved = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Deploy -Action Status -LogDir $LogDir 2>$null | Out-String }
+    finally { $ErrorActionPreference = $saved }
+    return ($out | ConvertFrom-Json)
+}
+
+# machine-status from the INSTALLED policy tool (what the installed agent version sees).
+function Get-MachineStatus {
+    $dir = (Get-ItemProperty "HKLM:\SOFTWARE\ClipSanitizer\Enterprise").InstallDir
+    return (& (Join-Path $dir "clipsan-policy.exe") machine-status | Out-String | ConvertFrom-Json)
+}
+
+$PolicyKey = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise"
 
 # ---------------------------------------------------------------- keys and policies
 $keyOut = & $PolicyTool keygen --out-dir (Join-Path $Work "keys") --comment "installer test" | Out-String
@@ -114,6 +151,19 @@ Assert ($trust -and $trust.$KeyId) "trusted key provisioned and still present af
 $floor = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise" -ErrorAction SilentlyContinue
 Assert ($floor -and $floor.MinimumPolicyRevision -eq 1) "machine revision floor written (revision 1)"
 Assert (Test-Path $PolicyFile) "policy deployed"
+$support = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\Support" -ErrorAction SilentlyContinue
+Assert ($support -and $support.Contact -eq "Contoso IT Service Desk" -and $support.Email -eq "servicedesk@contoso.example") "IT support contact from the policy recorded for users"
+Assert ((Get-ItemProperty $PolicyKey -ErrorAction SilentlyContinue).Enrolled -eq 1) "computer enrolled (agents fail closed without a valid policy)"
+$ms = Get-MachineStatus
+Assert ($ms.enrolled -eq $true -and $ms.policy_studio_enabled -eq $false) "installed agent sees: enrolled, Policy Studio disabled by default"
+$code = Invoke-Deploy @{ Action = "EnableStudio" }
+Assert ($code -eq 0 -and (Get-MachineStatus).policy_studio_enabled -eq $true) "EnableStudio turns the Policy Studio on (exit $code)"
+$code = Invoke-Deploy @{ Action = "DisableStudio" }
+Assert ($code -eq 0 -and (Get-MachineStatus).policy_studio_enabled -eq $false) "DisableStudio turns it off again (exit $code)"
+$PolicyStudioSddl = (Get-Acl -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\ClipSanitizer\Enterprise").Access |
+    Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-32-545" -and
+                   ([int]$_.RegistryRights -band (0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000)) -ne 0 }
+Assert (-not $PolicyStudioSddl) "Users cannot write the enrollment / Policy Studio switches (HKLM Policies)"
 
 $acl = Get-Acl -LiteralPath $DataDir
 Assert ($acl.AreAccessRulesProtected) "policy folder does not inherit ProgramData permissions"
@@ -174,7 +224,47 @@ Assert (Test-Path $PolicyFile) "policy kept by a plain uninstall (reinstall keep
 $code = Invoke-Deploy @{ Action = "Uninstall"; RemovePolicy = $true; RemoveTrust = $true }
 Assert ($code -eq 0) "cleanup uninstall (exit $code)"
 Assert (-not (Test-Path $DataDir)) "policy folder removed"
-Assert (-not (Test-Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise")) "trust keys removed"
+Assert (-not (Test-Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise")) "trust keys, enrollment and support contact removed"
+
+# ---------------------------------------------------------------- upgrade from the previous release
+if ($PreviousMsiPath) {
+    $prev = Get-MsiVersion $PreviousMsiPath
+    $cur = Get-MsiVersion $MsiPath
+    Assert ([version]$prev -lt [version]$cur) "previous release $prev is older than this build $cur"
+    $Legacy1 = New-SignedPolicy 1 "legacy1" -Legacy
+    $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $PreviousMsiPath; PublicKeyFile = $PublicKey; ExpectedFingerprint = $Fingerprint;
+                             PolicyFile = $Legacy1; SetRevisionFloor = $true; RequiredPolicyId = "contoso-default" }
+    Assert ($code -eq 0) "release $prev installed and provisioned (exit $code)"
+    Assert ((Get-ItemProperty "HKLM:\SOFTWARE\ClipSanitizer\Enterprise").Version -eq $prev) "installed version reported as $prev"
+    # Deployments made with $prev's own deploy script carry no Enrolled marker: the upgrade must still be managed.
+    Remove-ItemProperty -LiteralPath $PolicyKey -Name "Enrolled" -ErrorAction SilentlyContinue
+    $policyHash = (Get-FileHash $PolicyFile).Hash
+    $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath; RestartRunning = $true }
+    Assert ($code -eq 0 -or $code -eq 3010) "upgrade $prev -> $cur in place, without uninstalling first (exit $code)"
+    $wi = New-Object -ComObject WindowsInstaller.Installer
+    $codes = @($wi.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $wi, @("{3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A}")))
+    Assert ($codes.Count -eq 1) "exactly one Enterprise product registered after $prev -> $cur"
+    $inst = Get-ItemProperty "HKLM:\SOFTWARE\ClipSanitizer\Enterprise"
+    Assert ($inst.Version -eq $cur) "registry reports version $cur (got $($inst.Version))"
+    $exeVersion = (Get-Item (Join-Path $inst.InstallDir "ClipSanitizerEnterprise.exe")).VersionInfo.ProductVersion
+    Assert ($exeVersion -like "$cur*") "installed agent executable is $cur (got $exeVersion)"
+    $st = Get-DeployStatus
+    Assert ($st.version -eq $cur -and $st.policy_valid -eq $true) "Status: version $cur, policy still valid under the new agent"
+    Assert ((Get-FileHash $PolicyFile).Hash -eq $policyHash) "policy file preserved across $prev -> $cur"
+    $trust = Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys" -ErrorAction SilentlyContinue
+    Assert ($trust -and $trust.$KeyId) "trusted key preserved across $prev -> $cur"
+    $pk = Get-ItemProperty $PolicyKey
+    Assert ($pk.MinimumPolicyRevision -eq 1 -and $pk.RequiredPolicyId -eq "contoso-default") "revision floor and required policy id preserved"
+    $ms = Get-MachineStatus
+    Assert ($ms.enrolled -eq $true -and $ms.installed_version -eq $cur) "upgraded agent recognises the $prev deployment as managed (fail closed)"
+    $code = Invoke-Deploy @{ Action = "SetPolicy"; PolicyFile = $Rev2; SetRevisionFloor = $true }
+    Assert ($code -eq 0) "a $cur policy (support section) activates after the upgrade (exit $code)"
+    Assert ((Get-ItemProperty "$PolicyKey\Support" -ErrorAction SilentlyContinue).Contact -eq "Contoso IT Service Desk") "support contact recorded after the upgrade"
+    $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $PreviousMsiPath }
+    Assert ($code -eq 12) "downgrade back to $prev refused (exit $code)"
+    $code = Invoke-Deploy @{ Action = "Uninstall"; RemovePolicy = $true; RemoveTrust = $true }
+    Assert ($code -eq 0 -or $code -eq 3010) "cleanup after the release upgrade test (exit $code)"
+}
 
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures) { Write-Host "$($script:Failures) assertion(s) failed" -ForegroundColor Red; exit 1 }

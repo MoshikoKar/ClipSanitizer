@@ -65,8 +65,11 @@ Revisions only move forward. To go back to older **rules**:
 
 ## Recovering a machine without a valid policy
 
-Symptoms: the status bar shows **Sanitizing disabled**, the tray reads *Policy: NOT VALID*, and audit
-events 120-126 appear. Nothing is sanitized and nothing is copied, by design.
+Symptoms on a managed computer (Policy Error): the status bar shows **Sanitizing disabled** with the
+reason and the IT contact, the tray reads *Policy: NOT VALID - sanitizing disabled*, and audit events
+120-126 and 128 appear. Nothing is sanitized and nothing is copied, by design: a managed computer never
+falls back to the weaker built-in rules ([protection-states.md](protection-states.md)). Deploy a valid
+policy (a new Policy Studio package, or `-Action SetPolicy`) and agents recover within seconds.
 
 1. `& "C:\Program Files\ClipSanitizer Enterprise\clipsan-policy.exe" verify C:\ProgramData\ClipSanitizer\Enterprise\policy.json --machine`
    shows the exact reason.

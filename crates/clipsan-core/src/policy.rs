@@ -1,8 +1,9 @@
 //! Enterprise policy: schema, validation, rollback checks and compilation into an `Engine`.
 //!
 //! Load order (spec 8.1): verify signature -> parse + schema version -> validity window and agent
-//! version -> rollback -> rule expressions -> conflicts -> build engine. Any failure is an error; there
-//! is no fallback to unmanaged behaviour.
+//! version -> rollback -> rule expressions -> conflicts -> build engine. Any failure is an error and no
+//! part of a rejected policy is ever applied. The agent then enforces [`builtin_baseline`] (the default
+//! rule set, credentials mandatory) - never unmanaged, user-editable behaviour.
 
 use crate::engine::{builtin_rule_names, compile, escape, is_risky_regex, key_value_regex, regex_spans, Engine, Exclusion, Pattern, Tier};
 use crate::signing::{self, SignError, TrustedKey};
@@ -63,6 +64,9 @@ pub struct Policy {
     pub user_preferences: UserPreferences,
     #[serde(default)]
     pub security: Security,
+    /// Who users should contact about the policy (shown in the agent, never interpreted).
+    #[serde(default, skip_serializing_if = "Support::is_empty")]
+    pub support: Support,
     /// Free-form administrative metadata (owner, ticket, notes). Never interpreted.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
@@ -220,6 +224,105 @@ fn default_max_input() -> u64 {
 impl Default for Security {
     fn default() -> Self {
         Security { allow_clipboard_fallback: true, allow_pause: true, max_input_bytes: DEFAULT_MAX_INPUT_BYTES }
+    }
+}
+
+/// IT contact details shown to users (status banner, warnings). All fields optional, plain text.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Support {
+    /// Team or person, e.g. "IT Service Desk".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub contact: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phone: String,
+    /// Portal / ticket page (http or https).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// Short note for users, e.g. "Open a ticket in the 'Security tools' category".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+pub const SUPPORT_FIELD_MAX: usize = 200;
+pub const SUPPORT_MESSAGE_MAX: usize = 500;
+
+impl Support {
+    pub fn is_empty(&self) -> bool {
+        self.contact.is_empty() && self.email.is_empty() && self.phone.is_empty() && self.url.is_empty() && self.message.is_empty()
+    }
+
+    /// Problems with the fields, as (field, message). Used by validation and when reading the registry.
+    pub fn problems(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for (field, v, max) in [("contact", &self.contact, SUPPORT_FIELD_MAX), ("email", &self.email, SUPPORT_FIELD_MAX),
+                                ("phone", &self.phone, SUPPORT_FIELD_MAX), ("url", &self.url, SUPPORT_FIELD_MAX),
+                                ("message", &self.message, SUPPORT_MESSAGE_MAX)] {
+            if v.chars().count() > max {
+                out.push((field, format!("must be at most {max} characters")));
+            }
+            if v.chars().any(|c| c.is_control()) {
+                out.push((field, "must be a single line of text".into()));
+            }
+        }
+        if !self.email.is_empty() && (self.email.contains(char::is_whitespace) || !self.email.contains('@')) {
+            out.push(("email", "must be an e-mail address such as helpdesk@example.com".into()));
+        }
+        let url = self.url.to_ascii_lowercase();
+        if !self.url.is_empty() && (!(url.starts_with("https://") || url.starts_with("http://")) || self.url.contains(char::is_whitespace)) {
+            out.push(("url", "must start with https:// (or http://)".into()));
+        }
+        out
+    }
+
+    /// Fields from `self`, each missing one taken from `fallback`.
+    pub fn or(&self, fallback: &Support) -> Support {
+        let pick = |a: &String, b: &String| if a.is_empty() { b.clone() } else { a.clone() };
+        Support {
+            contact: pick(&self.contact, &fallback.contact),
+            email: pick(&self.email, &fallback.email),
+            phone: pick(&self.phone, &fallback.phone),
+            url: pick(&self.url, &fallback.url),
+            message: pick(&self.message, &fallback.message),
+        }
+    }
+}
+
+/// Oldest agent that understands every field `p` uses (agents reject unknown fields).
+pub fn required_agent_version(p: &Policy) -> &'static str {
+    if p.support.is_empty() { "0.3.0" } else { "0.3.1" }
+}
+
+// ----------------------------------------------------------------------------- baseline
+
+pub const BASELINE_POLICY_ID: &str = "builtin-baseline";
+
+/// What the agent enforces when no valid organisation policy is active: every built-in rule in Standard
+/// mode (the Personal edition's defaults), the credential rules mandatory, default preferences. It is
+/// compiled into the agent, so it cannot be edited or replaced without administrator rights.
+pub fn builtin_baseline() -> Policy {
+    Policy {
+        schema_uri: None,
+        schema_version: SCHEMA_VERSION,
+        policy_id: BASELINE_POLICY_ID.into(),
+        name: "Built-in protection".into(),
+        organization: "ClipSanitizer".into(),
+        revision: 0,
+        revision_epoch: 0,
+        created: "2026-01-01T00:00:00Z".into(),
+        valid_from: None,
+        valid_until: None,
+        min_agent_version: None,
+        sanitization: Sanitization { mode: Mode::Standard, disabled_builtin_rules: vec![] },
+        mandatory_rules: vec![],
+        include_rules: vec![],
+        exclude_rules: vec![],
+        user_preferences: UserPreferences::default(),
+        security: Security::default(),
+        support: Support::default(),
+        metadata: BTreeMap::new(),
     }
 }
 
@@ -529,6 +632,14 @@ pub fn validate_static(p: &Policy, opts: &ValidationOptions) -> Report {
     }
     if p.user_preferences.hotkey.default.trim().is_empty() || !p.user_preferences.hotkey.default.contains('+') {
         r.err("E_FIELD", "user_preferences.hotkey.default", "must be a combination such as Ctrl+Alt+C");
+    }
+    for (field, message) in p.support.problems() {
+        r.err("E_FIELD", format!("support.{field}"), message);
+    }
+    let needed = required_agent_version(p);
+    if p.min_agent_version.as_deref().and_then(parse_version) < parse_version(needed) {
+        r.warn("W_MIN_AGENT_VERSION", "min_agent_version", format!(
+            "this policy uses fields that need agent {needed} or newer; set min_agent_version to \"{needed}\" so older agents report it clearly"));
     }
     if p.include_rules.len() + p.exclude_rules.len() > MAX_RULES {
         r.err("E_LIMIT", "include_rules", format!("at most {MAX_RULES} include + exclude rules"));

@@ -16,8 +16,8 @@
     "revision_epoch": { "type": "integer", "minimum": 0, "default": 0, "description": "Increase ONLY for an authorised recovery that needs to go back to a lower revision number." },
     "created": { "$ref": "#/$defs/utc" },
     "valid_from": { "$ref": "#/$defs/utc", "description": "Policy is refused before this time." },
-    "valid_until": { "$ref": "#/$defs/utc", "description": "Policy is refused (and sanitizing disabled) from this time." },
-    "min_agent_version": { "type": "string", "pattern": "^v?\\d+\\.\\d+\\.\\d+", "description": "Older agents refuse the policy (fail closed)." },
+    "valid_until": { "$ref": "#/$defs/utc", "description": "Policy is refused from this time; managed agents stop sanitizing until a newer policy is deployed." },
+    "min_agent_version": { "type": "string", "pattern": "^v?\\d+\\.\\d+\\.\\d+", "description": "Older agents refuse the policy. Policies with a support section need 0.3.1." },
     "sanitization": {
       "type": "object",
       "additionalProperties": false,
@@ -52,6 +52,18 @@
         "allow_clipboard_fallback": { "type": "boolean", "default": true, "description": "Hotkey with nothing selected sanitizes the existing clipboard text." },
         "allow_pause": { "type": "boolean", "default": true, "description": "Users may pause the hotkey from the tray." },
         "max_input_bytes": { "type": "integer", "minimum": 1024, "maximum": 268435456, "default": 8388608 }
+      }
+    },
+    "support": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "IT contact shown to users in the agent (status bar, warnings). Plain single-line text. Requires agent 0.3.1 or newer.",
+      "properties": {
+        "contact": { "type": "string", "maxLength": 200, "description": "Team or person, e.g. IT Service Desk." },
+        "email": { "type": "string", "maxLength": 200, "pattern": "^[^\\s@]+@[^\\s]+$" },
+        "phone": { "type": "string", "maxLength": 200 },
+        "url": { "type": "string", "maxLength": 200, "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://\\S+$", "description": "Portal or ticket page." },
+        "message": { "type": "string", "maxLength": 500, "description": "Short note for users." }
       }
     },
     "metadata": { "type": "object", "description": "Free-form administrative data (owner, contact, change ticket). Never interpreted. Do not put secrets here." }

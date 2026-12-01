@@ -6,12 +6,15 @@
 //! the policy. Organisation-pinned builds (`CLIPSAN_PINNED_KEYS` set at compile time) ignore the
 //! registry keys entirely.
 
-use crate::policy::RevisionMark;
+use crate::policy::{RevisionMark, Support};
 use crate::signing::TrustedKey;
 use std::path::PathBuf;
 
 pub const REG_KEY: &str = r"SOFTWARE\Policies\ClipSanitizer\Enterprise";
 pub const REG_TRUSTED_KEYS: &str = r"SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys";
+/// IT contact shown to users, even when no valid policy is installed (written by the deploy script from
+/// the policy's `support` section, or set directly by GPO). Values: Contact, Email, Phone, Url, Message.
+pub const REG_SUPPORT: &str = r"SOFTWARE\Policies\ClipSanitizer\Enterprise\Support";
 pub const POLICY_FILE_NAME: &str = "policy.json";
 
 /// Comma-separated base64 Ed25519 public keys embedded at build time (organisation-specific build).
@@ -28,6 +31,29 @@ pub struct MachineConfig {
     pub floor: RevisionMark,
     /// When set, the signed policy's policy_id must equal this value.
     pub required_policy_id: Option<String>,
+    /// Machine-level IT contact (fields that fail validation are dropped).
+    pub support: Support,
+    /// An administrator provisioned this computer for organisation management (trusted keys, the
+    /// `Enrolled` marker, a revision floor, a required policy id or a custom policy path - all HKLM, or a
+    /// pinned build). An enrolled agent never falls back to the built-in rules: without a valid policy it
+    /// refuses to sanitize (fail closed). Only an administrator can un-enroll (deploy `-RemoveTrust`).
+    pub enrolled: bool,
+    /// HKLM `PolicyStudio` = 1: administrators may use the Policy Studio on this computer.
+    pub policy_studio: bool,
+}
+
+/// Keep only the support fields that pass validation (a bad registry value must not break the agent).
+pub fn sanitize_support(mut s: Support) -> Support {
+    for (field, _) in s.problems() {
+        match field {
+            "contact" => s.contact.clear(),
+            "email" => s.email.clear(),
+            "phone" => s.phone.clear(),
+            "url" => s.url.clear(),
+            _ => s.message.clear(),
+        }
+    }
+    s
 }
 
 /// Parse the build-time pinned key list.
@@ -211,9 +237,34 @@ pub fn read_machine_config() -> MachineConfig {
                     cfg.required_policy_id = Some(id.trim().to_string());
                 }
             }
+            let custom_path = matches!(k.value("PolicyPath"), Some(reg::Data::Text(p)) if !p.trim().is_empty());
+            cfg.enrolled = num("Enrolled").unwrap_or(0) != 0 || custom_path;
+            cfg.policy_studio = num("PolicyStudio").unwrap_or(0) == 1;
+        }
+        if let Some(k) = reg::open_hklm(REG_SUPPORT) {
+            let text = |name: &str| match k.value(name) {
+                Some(reg::Data::Text(t)) => t.trim().to_string(),
+                _ => String::new(),
+            };
+            cfg.support = sanitize_support(Support {
+                contact: text("Contact"),
+                email: text("Email"),
+                phone: text("Phone"),
+                url: text("Url"),
+                message: text("Message"),
+            });
         }
     }
+    cfg.enrolled = cfg.enrolled || has_management_anchor(&cfg);
     cfg
+}
+
+/// Any trust anchor (even a malformed one), revision floor or pinned policy id means an administrator set
+/// this machine up for organisation management. Deployments made before the `Enrolled` marker existed
+/// (0.3.0) are recognised this way.
+pub fn has_management_anchor(cfg: &MachineConfig) -> bool {
+    cfg.pinned || !cfg.trusted_keys.is_empty() || !cfg.rejected_keys.is_empty() || cfg.required_policy_id.is_some()
+        || cfg.floor > RevisionMark::default()
 }
 
 /// True if the MSI registered the all-users sign-in entry (HKLM Run).
@@ -282,6 +333,33 @@ mod tests {
         let (keys, rejected) = pinned_keys(&format!("{}, {} ,bogus", a.public_base64(), b.public_base64()));
         assert_eq!(keys, vec![a, b]);
         assert_eq!(rejected.len(), 1);
+    }
+
+    #[test]
+    fn any_management_anchor_means_enrolled() {
+        assert!(!has_management_anchor(&MachineConfig::default()), "a bare install is not enrolled");
+        let k = TrustedKey::from_bytes(SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes()).unwrap();
+        for cfg in [
+            MachineConfig { trusted_keys: vec![k], ..Default::default() },
+            MachineConfig { rejected_keys: vec!["bad entry".into()], ..Default::default() },
+            MachineConfig { required_policy_id: Some("contoso".into()), ..Default::default() },
+            MachineConfig { floor: RevisionMark { epoch: 0, revision: 3 }, ..Default::default() },
+            MachineConfig { pinned: true, ..Default::default() },
+        ] {
+            assert!(has_management_anchor(&cfg), "{cfg:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_support_fields_are_dropped_individually() {
+        let s = sanitize_support(Support {
+            contact: "IT Service Desk".into(),
+            email: "not an address".into(),
+            phone: "+1 555 0100".into(),
+            url: "javascript:alert(1)".into(),
+            message: "line one\nline two".into(),
+        });
+        assert_eq!(s, Support { contact: "IT Service Desk".into(), phone: "+1 555 0100".into(), ..Default::default() });
     }
 
     #[test]

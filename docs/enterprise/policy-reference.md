@@ -12,7 +12,7 @@ The agent rejects **unknown fields** and **duplicate keys**, so a typo can never
 | Field | Required | Type | Meaning |
 |---|---|---|---|
 | `$schema` | no | string | Editor schema path; ignored by the agent |
-| `schema_version` | yes | `1` | Format version. Other values: "unsupported schema version", sanitizing disabled |
+| `schema_version` | yes | `1` | Format version. Other values: "unsupported schema version" (Policy Error on a managed computer) |
 | `policy_id` | yes | id | Stable id of the policy lineage, e.g. `contoso-default` (`a-z 0-9 . _ -`, max 64) |
 | `name` | yes | string | Shown to users in the status bar |
 | `organization` | yes | string | Shown in the status details |
@@ -20,14 +20,15 @@ The agent rejects **unknown fields** and **duplicate keys**, so a typo can never
 | `revision_epoch` | no (0) | integer >= 0 | Increase only for an authorised rollback; see [policy-updates-and-recovery.md](policy-updates-and-recovery.md) |
 | `created` | yes | UTC time | `2026-11-30T00:00:00Z` (RFC 3339, `Z` only) |
 | `valid_from` | no | UTC time | Refused before this time |
-| `valid_until` | no | UTC time | Refused from this time. A running agent disables sanitizing when it passes |
-| `min_agent_version` | no | `X.Y.Z` | Older agents refuse the policy |
+| `valid_until` | no | UTC time | Refused from this time. A running agent on a managed computer stops sanitizing when it passes (Policy Error) |
+| `min_agent_version` | no | `X.Y.Z` | Older agents refuse the policy. A policy with a `support` section needs **0.3.1** (warning `W_MIN_AGENT_VERSION` otherwise; the Policy Studio sets it automatically) |
 | `sanitization` | yes | object | See below |
 | `mandatory_rules` | no | string[] | Built-in rule names and/or include ids added to mandatory protection. Not allowed: `Username`, `Hostname`, `CompanyDomain` (they depend on each computer) and, unless `mode` is `strict`, strict-only rules such as `URLHost` (`E_MANDATORY_UNSUPPORTED`) |
 | `include_rules` | no | rule[] | [rules-and-precedence.md](rules-and-precedence.md#include-rules-always-redact) |
 | `exclude_rules` | no | rule[] | [rules-and-precedence.md](rules-and-precedence.md#exclude-rules-preserve) |
 | `user_preferences` | no | object | Which harmless preferences users may change |
 | `security` | no | object | Behaviour switches |
+| `support` | no | object | IT contact shown to users; see below |
 | `metadata` | no | object | Free-form (owner, contact, change ticket). Never interpreted. Never put secrets here |
 
 ## `sanitization`
@@ -58,6 +59,24 @@ Enterprise.
 | `allow_clipboard_fallback` | `true` | With nothing selected, the hotkey sanitizes the text already on the clipboard. `false`: nothing is touched and the user is told to select text |
 | `allow_pause` | `true` | Shows *Pause hotkey* in the tray menu |
 | `max_input_bytes` | `8388608` | Larger texts are refused and nothing is copied (1024 - 268435456) |
+
+## `support`
+
+Shown to users in the status bar whenever something needs IT, in the details panel, and in the README of
+packages built by the Policy Studio. Plain single-line text; all fields optional.
+
+| Field | Max | Example |
+|---|---|---|
+| `contact` | 200 | `Contoso IT Service Desk` |
+| `email` | 200 | `servicedesk@contoso.example` (must contain `@`, no spaces) |
+| `phone` | 200 | `+1 555 0100 ext. 4357` |
+| `url` | 200 | `https://servicedesk.contoso.example` (`http://` or `https://` only) |
+| `message` | 500 | `Open a ticket in the 'Security tools' category to request a rule change.` |
+
+`Deploy-ClipSanitizerEnterprise.ps1` copies the section of every policy it activates to
+`HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise\Support` (values `Contact`, `Email`, `Phone`, `Url`,
+`Message`), so users still see whom to contact when the policy is later missing or rejected. You can also
+set those values directly by Group Policy Preferences; the agent ignores a value that fails the checks above.
 
 ## Validation codes
 

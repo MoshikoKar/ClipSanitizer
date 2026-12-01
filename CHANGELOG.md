@@ -4,6 +4,26 @@ All notable changes to Clip Sanitizer are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
+### Enterprise
+
+- Protection states: a computer that was never provisioned enforces **Built-in Protection** (the default rule
+  set, credentials mandatory). An enrolled (managed) computer **fails closed** (Policy Error, audit event 128)
+  when its policy is missing, expired, tampered with, untrusted or rolled back; it never falls back to weaker
+  rules. Enrollment lives in HKLM (`Enrolled` marker, trusted keys, revision floor, required policy id), and
+  0.3.0 deployments are recognised as managed. See docs/enterprise/protection-states.md
+- Policy Studio (`--studio`, Details > Policy Studio): edit the policy in forms, test it, keep the signing key
+  DPAPI-encrypted in a private folder of the administrator's profile, and build a deployment folder (MSI, signed
+  policy, public key, Install / Update-Policy / Uninstall scripts, README). Off by default: enabled per computer
+  with `Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio`, limited to local Administrators, and every
+  Studio command is authorised in Rust (window, machine switch, group membership). Packages are only built with
+  an MSI at least as new as the Studio
+- `support` policy section (IT contact shown to users, requires agent 0.3.1); the deploy script mirrors it to
+  HKLM so it is shown even in Policy Error
+- `clipsan-policy machine-status` reports `installed_version`, `enrolled` and `policy_studio_enabled`
+- CI: real upgrade test from the 0.3.0 release MSI (built from its own commit) to 0.3.1
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
@@ -11,7 +31,6 @@ All notable changes to Clip Sanitizer are documented in this file.
 - **ClipSanitizer Enterprise** edition (`ClipSanitizer-Enterprise-x64.msi`), built from the same code with the `enterprise` Cargo feature:
   - Ed25519-signed organisation policy (`C:\ProgramData\ClipSanitizer\Enterprise\policy.json`), verified offline against keys in `HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys` (or compiled into an organisation-pinned build)
   - Mandatory credential rules that cannot be disabled or excluded; organisation Include / Exclude rules (literal, case-insensitive literal, regex, key/value, domain, JSON/XML field) with deterministic precedence and conflict validation
-  - Fail-closed operation: without a valid, unexpired, compatible policy nothing is sanitized or copied
   - Live policy updates through a file-change notification with atomic activation; rejected updates keep the previous policy; rollback protection (per-user high-water mark, optional machine floor, signed revision epochs for authorised recovery)
   - Locked settings enforced in the Rust backend; harmless preferences (hotkey, paste-over-selection, notifications) user-configurable only where the policy allows
   - Status bar with policy name, revision, validation state, operational state and hotkey availability; local audit log and Windows event log events

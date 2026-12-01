@@ -10,7 +10,7 @@
     Edit $MinimumVersion below when you publish a new version (Intune does not pass parameters to detection
     scripts).
 #>
-param([string]$MinimumVersion = "0.3.0")
+param([string]$MinimumVersion = "0.3.1")
 
 $UpgradeCode = "{3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A}"
 try {

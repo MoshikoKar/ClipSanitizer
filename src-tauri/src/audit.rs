@@ -33,6 +33,10 @@ pub enum Event {
     UnsupportedSchema = 124,
     PolicyNotUsable = 125,
     PolicyExpiredAtRuntime = 126,
+    /// No valid organisation policy: the compiled-in baseline rules are enforced.
+    BuiltinProtectionActive = 127,
+    /// Enrolled (managed) computer without a valid organisation policy: sanitizing disabled (fail closed).
+    ManagedPolicyUnavailable = 128,
     EngineInitFailed = 130,
     ConfigurationConflict = 140,
     ManagedSettingDenied = 150,

@@ -6,6 +6,8 @@ policy** that IT deploys. Users cannot change it.
 
 | Guide | Covers |
 |---|---|
+| [policy-studio.md](policy-studio.md) | **Start here.** Build the policy in forms, test it, and create a ready-to-deploy package |
+| [protection-states.md](protection-states.md) | Built-in Protection, Managed Protection and Policy Error: when each applies and why managed computers fail closed |
 | [installation.md](installation.md) | Requirements, silent install / upgrade / uninstall, MSI properties, exit codes, multi-user behaviour, moving from Personal |
 | [deployment-gpo.md](deployment-gpo.md) | Active Directory Group Policy |
 | [deployment-vicarius.md](deployment-vicarius.md) | Vicarius vRx / vScript |
@@ -71,13 +73,36 @@ policy** that IT deploys. Users cannot change it.
 | Hotkey, paste-over-selection, notifications | user | policy default; user only if the policy allows |
 | Start at sign-in | per-user choice | all users, set by the MSI (`AUTOSTART=0` to disable) |
 | Updates | GitHub Releases (in app) | IT deploys MSI upgrades; no update code in the binary |
-| Without a valid policy | n/a | **sanitizing disabled** (fail closed) |
+| Without a valid policy | n/a | never provisioned: **Built-in Protection** (default rules, credentials mandatory). Managed computer: **Policy Error**, sanitizing disabled (fail closed). See [protection-states.md](protection-states.md) |
 | Audit | none | local audit log + Windows Application event log |
 
 Both editions can be installed on the same computer, but only one runs. When Enterprise is installed,
 Personal shows a notice and exits at start-up. See [installation.md](installation.md#moving-from-personal).
 
-## Five-minute quick start (test machine)
+## Five-minute quick start
+
+Out of the box, the MSI already protects users. A computer that was never provisioned enforces the
+built-in rules: the same defaults as Personal, with passwords, keys and tokens always on. The policy adds
+your organisation's rules, user options and the IT contact users see. Once a computer is managed, it never
+drops back to the built-in rules ([protection-states.md](protection-states.md)).
+
+1. Install `ClipSanitizer-Enterprise-x64.msi` on **your own** (IT) computer.
+2. Enable the Policy Studio there, once, in an elevated PowerShell. It is off on every computer by
+   default and, even when on, limited to local Administrators:
+   `.\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio` (the script is in the AdminKit).
+3. Open the window from the tray icon > **Details** > **Policy Studio** (or run
+   `"C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio`).
+4. Fill in the organisation name and IT contact, adjust the rules, try them in **Test**.
+5. **Publish**: create the signing key (once, then **Back up**), choose the MSI, **Build deployment
+   package**. You get a folder with the MSI, the signed `policy.json` and `Install.cmd`.
+6. **Install on this computer** to try it, then deploy the same folder with Intune, Configuration
+   Manager, GPO or your RMM tool: the command is `Install.cmd` (details in the folder's `README.txt`).
+
+Policy updates: change the draft in the Studio, build again (the revision goes up by itself), run the new
+folder's `Install.cmd` or `Update-Policy.cmd`. Running agents switch within seconds. See
+[policy-studio.md](policy-studio.md).
+
+### Command-line alternative (automation, CI)
 
 All commands run in an elevated Windows PowerShell 5.1 prompt, in the folder that contains the extracted
 `ClipSanitizer-Enterprise-AdminKit.zip` and `ClipSanitizer-Enterprise-x64.msi`.
@@ -101,4 +126,4 @@ Copy-Item .\policies\examples\default-enterprise.json .\contoso-policy.json
 ```
 
 Sign out and back in (or run `-Action Restart`). The tray app starts automatically, and its window shows
-**Sanitizer operational** with the policy name and revision.
+**Organization policy active** with the policy name and revision.

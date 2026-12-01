@@ -7,7 +7,7 @@
 | Only organisation-approved rules are enforced | Ed25519-signed policy. The agent verifies the exact signed bytes against keys in HKLM (or keys compiled into an organisation-pinned build) |
 | Users cannot weaken the policy through the app | Every Tauri command is authorised in Rust: rule toggles, patterns file, mode, updates, start-at-sign-in and locked preferences are refused (and audited) whatever the UI sends. A hand-edited `preferences.json` cannot override a locked preference |
 | Credentials stay protected | Mandatory rules cannot be disabled or excluded, by validation and independently by precedence at runtime |
-| Fail closed | Without a valid, unexpired, compatible policy there is no engine: hotkey, tray and window all refuse. The policy is checked **before** the hotkey copies the selection, so the clipboard is not touched. If sanitizing fails after the hotkey copied the selection (input over the size limit, a rule that could not finish, the clipboard could not be written, the policy expired in between), the copied **text** is removed rather than left on the clipboard unsanitized, and the notification says so (or warns if removal failed). A copy that produced no text (files, an image) is left alone, and content the user put on the clipboard themselves is never cleared: when nothing was selected, or for the tray and window actions. Nothing is ever shown or copied as "sanitized" unless the backend produced it |
+| Fail closed (managed), safe default (unmanaged) | A computer an administrator provisioned (HKLM enrollment, see [protection-states.md](protection-states.md)) has no engine without a valid, unexpired, compatible policy: hotkey, tray and window all refuse (**Policy Error**). It never falls back to weaker rules after policy deletion, expiry, a signature failure or a rollback. Only a computer that was never provisioned enforces the **built-in baseline** compiled into the binary (default rules, credentials mandatory). No part of a rejected policy is ever applied. If sanitizing fails after the hotkey copied the selection (input over the size limit, a rule that could not finish, the clipboard could not be written, the policy expired in between), the copied **text** is removed rather than left on the clipboard unsanitized, and the notification says so (or warns if removal failed). A copy that produced no text (files, an image) is left alone, and content the user put on the clipboard themselves is never cleared: when nothing was selected, or for the tray and window actions. Nothing is ever shown or copied as "sanitized" unless the backend produced it |
 | Users cannot swap the policy file | The agent refuses a policy whose file, folder or parent folder this user could write, replace, rename or re-permission (checked with Windows `AccessCheck` against the user's own token, so ownership of a folder the user pre-created counts), or that is a junction / symbolic link. The deployment script never adopts such a folder: it moves it aside and recreates it owned by Administrators. Its own logs go to admin-only `C:\Windows\Logs\ClipSanitizer` |
 | Mandatory rules are always present | A policy cannot make a machine-dependent rule (`Username`, `Hostname`, `CompanyDomain`) or, in standard mode, a strict-only rule mandatory; a mandatory rule missing at load time fails the load instead of being skipped |
 | No silent downgrade of rules | Rollback protection (per-user high-water mark + optional machine floor); same-revision-different-content refused |
@@ -73,17 +73,19 @@ previous file) and to the Application event log (source `ClipSanitizer Enterpris
 | 101 | Info | Application version changed |
 | 110 / 111 | Info | Policy loaded / policy updated (id, name, revision, key id) |
 | 112 | Warning | Policy update rejected, previous policy still active |
-| 120 | Error | Policy file missing |
+| 120 | Warning | Policy file missing (normal before the first policy is deployed) |
 | 121 | Error | Invalid signature / untrusted key / no trusted keys |
 | 122 | Error | Policy validation failed (codes and paths only) |
 | 123 | Error | Policy revision rejected (rollback) |
 | 124 | Error | Unsupported schema version |
 | 125 | Error | Policy not yet valid / expired / requires a newer agent |
 | 126 | Error | Active policy expired while running |
+| 127 | Warning | Never-provisioned computer without a policy: built-in protection enforced |
+| 128 | Error | Managed computer without a valid policy: sanitizing disabled (fail closed) |
 | 130 | Error | Sanitization engine initialisation failed |
 | 140 | Warning | Configuration conflict (bad trust key entry, watcher unavailable, Personal running, policy warnings) |
 | 150 | Warning | Blocked attempt to change a managed setting |
-| 160 | Warning | Sanitize refused (no valid policy). Logged once per status change |
+| 160 | Warning | Sanitize refused: text larger than the size limit, or Policy Error (logged once per state change) |
 
 Events contain versions, policy names, revisions, key ids and error categories. They **never** contain
 clipboard text, sanitized text, credentials or policy rule expressions.

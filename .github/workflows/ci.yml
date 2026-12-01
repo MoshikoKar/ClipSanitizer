@@ -55,6 +55,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the previous release's commit is built for the upgrade test
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -88,11 +90,20 @@ jobs:
           Copy-Item dist/ClipSanitizer-Enterprise-x64.msi "$env:RUNNER_TEMP/upgrade.msi"
           git checkout -- Cargo.toml
 
+      - name: Build previous release MSI (0.3.0 at 2045d0f) for the release upgrade test
+        shell: pwsh
+        run: |
+          git worktree add "$env:RUNNER_TEMP/previous" 2045d0f9466e0b4408acc786b6c70f99b2521163
+          Push-Location "$env:RUNNER_TEMP/previous"
+          .\build.ps1 -Edition Enterprise
+          Copy-Item dist/ClipSanitizer-Enterprise-x64.msi "$env:RUNNER_TEMP/previous.msi"
+          Pop-Location
+
       - name: Installer lifecycle test (elevated runner)
         shell: powershell
         run: |
           .\deploy\tests\Test-EnterpriseInstaller.ps1 -MsiPath "$env:RUNNER_TEMP\base.msi" `
-            -UpgradeMsiPath "$env:RUNNER_TEMP\upgrade.msi" -PolicyTool "$PWD\target\release\clipsan-policy.exe" -LogDir "$env:RUNNER_TEMP\installer-logs"
+            -UpgradeMsiPath "$env:RUNNER_TEMP\upgrade.msi" -PreviousMsiPath "$env:RUNNER_TEMP\previous.msi" -PolicyTool "$PWD\target\release\clipsan-policy.exe" -LogDir "$env:RUNNER_TEMP\installer-logs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload installer logs

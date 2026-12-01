@@ -1,0 +1,85 @@
+/* Policy Studio: builds on style.css (colours, buttons, inputs, .output). */
+body.studio { overflow: hidden; }
+.studio-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
+.form { overflow: auto; padding: 14px 16px 40px; display: flex; flex-direction: column; gap: 14px; }
+.side { overflow: auto; padding: 14px 16px 40px 0; display: flex; flex-direction: column; gap: 14px; }
+
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.card h2 { margin: 0 0 10px; font-size: 15px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.card h2 small { font-weight: 400; font-size: 12px; color: var(--muted); }
+.step {
+  display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%;
+  background: var(--accent); color: var(--accent-text); font-size: 12px; font-weight: 700;
+}
+.note { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
+.note code { font: 12px "Cascadia Mono", Consolas, monospace; color: var(--text); }
+
+.fields { display: grid; gap: 10px 16px; }
+.fields.two { grid-template-columns: 1fr 1fr; }
+.fields label, .prefs label { display: flex; flex-direction: column; gap: 4px; font-weight: 600; font-size: 13px; }
+.fields label small { font-weight: 400; color: var(--muted); }
+.fields .span2 { grid-column: 1 / -1; }
+select {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px;
+}
+input.bad, select.bad { border-color: var(--error); }
+/* One control height everywhere (selects are taller than inputs by default). */
+.studio input:not([type=checkbox]), .studio select { height: 34px; line-height: normal; }
+
+.builtin { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 12px; margin-top: 10px; max-height: 300px; overflow: auto; }
+.builtin label { display: flex; align-items: center; gap: 7px; padding: 3px 4px; border-radius: 5px; font-size: 13px; }
+.builtin label:hover { background: var(--bg); }
+.builtin .tag { font-size: 10px; font-weight: 700; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; }
+.builtin .tag.lock { color: var(--accent); border-color: var(--accent); }
+.builtin label.off span.n { color: var(--muted); text-decoration: line-through; }
+
+table.rules { width: 100%; border-collapse: collapse; margin-bottom: 8px; }
+table.rules th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 4px 6px; }
+table.rules th small { font-weight: 400; }
+/* Rows align on the input line (help text under a value must not push the other cells down). */
+table.rules td { padding: 3px 4px; vertical-align: top; }
+table.rules td input:not([type=checkbox]), table.rules td select { width: 100%; }
+table.rules td:first-child { width: 165px; }
+table.rules td.c { text-align: center; width: 1%; white-space: nowrap; }
+table.rules td.c input[type=checkbox] { margin: 11px 0 0; }
+table.rules td.c button.x { height: 34px; }
+table.rules tbody:empty::after { content: "None yet."; display: block; color: var(--muted); font-size: 12px; padding: 4px; }
+table.rules .help { display: block; font-size: 11px; color: var(--muted); padding-top: 2px; }
+table.rules .mc { font-size: 11px; color: var(--muted); display: inline-flex; gap: 4px; align-items: center; }
+button.x { border: none; background: transparent; color: var(--muted); padding: 2px 8px; font-size: 16px; }
+button.x:hover { color: var(--error); }
+
+.prefs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; align-items: center; }
+.prefs label.check { flex-direction: row; align-items: center; gap: 7px; font-weight: 400; }
+.prefs #p-hotkey { cursor: pointer; font-family: "Cascadia Mono", Consolas, monospace; }
+.prefs .inline { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+.prefs #p-max { width: 90px; }
+
+.problems ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.problems li { padding-left: 18px; position: relative; }
+.problems li::before { position: absolute; left: 0; font-weight: 700; }
+.problems li.error { color: var(--error); }
+.problems li.error::before { content: "!"; }
+.problems li.warning { color: var(--warn); }
+.problems li.warning::before { content: "i"; }
+.problems li.ok { color: var(--ok); }
+.problems li.ok::before { content: "\2713"; }
+
+#test-input { width: 100%; height: 110px; resize: vertical; font: 12px/1.5 "Cascadia Mono", Consolas, monospace; }
+#test-output { min-height: 80px; max-height: 220px; margin-top: 8px; font-size: 12px; }
+
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 10px 12px; font-size: 13px; margin-bottom: 14px; }
+.kv > span { color: var(--muted); padding-top: 2px; }
+.kv .path { word-break: break-all; margin-bottom: 4px; }
+.kv .warn-text { color: var(--warn); }
+.kv .row { margin-top: 4px; }
+button.wide { width: 100%; }
+.ok-text { color: var(--ok); font-size: 13px; word-break: break-all; }
+.publish .msg { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+
+@media (max-width: 980px) {
+  .studio-body { grid-template-columns: 1fr; overflow: auto; }
+  .form, .side { overflow: visible; padding: 14px 16px; }
+  .fields.two, .prefs { grid-template-columns: 1fr; }
+}

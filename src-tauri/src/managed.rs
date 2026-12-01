@@ -1,8 +1,13 @@
 //! Enterprise edition: organisation policy lifecycle, managed settings and policy change detection.
 //!
 //! Security model (docs/enterprise/security-model.md):
-//! - The engine only ever comes from a signed, validated policy. Without one, `AppState.engine` is
-//!   `None` and every sanitize path refuses (fail closed) - there is no unmanaged fallback.
+//! - The engine comes from a signed, validated policy. What happens without one depends on enrollment
+//!   (`MachineConfig::enrolled`, HKLM only):
+//!   * never provisioned (bare MSI install): the compiled-in baseline (`policy::builtin_baseline`: every
+//!     default rule, credentials mandatory) - "Built-in protection";
+//!   * enrolled (an administrator provisioned trust / policy): fail closed - no engine, every sanitize
+//!     path refuses ("Policy error"). A managed computer never silently drops to weaker rules because
+//!     its policy was deleted, expired, failed its signature or was rolled back.
 //! - A rejected replacement never displaces a valid active policy (atomic activation); the active
 //!   policy is still dropped when it expires.
 //! - Every Tauri command that could change security-relevant state is authorised here, in Rust;
@@ -11,7 +16,7 @@
 use crate::audit::{format_utc, Audit, Event, Level};
 use crate::{AppState, Settings, SettingsInput};
 use clipsan_core::engine::Engine;
-use clipsan_core::policy::{self, LoadContext, LoadErrorKind, Policy, RevisionMark, RevisionState, UserPreferences};
+use clipsan_core::policy::{self, LoadContext, LoadErrorKind, Policy, RevisionMark, RevisionState, Support, UserPreferences};
 use clipsan_core::signing::MAX_ENVELOPE_BYTES;
 use clipsan_core::trust::{self, MachineConfig};
 use serde::{Deserialize, Serialize};
@@ -62,9 +67,29 @@ pub struct Managed {
     /// Last text produced by the backend sanitizer; `copy_text` only copies this.
     pub last_output: Option<String>,
     pub personal_running: bool,
-    /// A refused sanitize was already audited for the current status (avoid one event per keypress).
+    /// The compiled-in baseline is the active engine (no valid organisation policy, not enrolled).
+    pub baseline: bool,
+    /// A refused sanitize was already audited for the current state (one event, not one per keypress).
     pub refusal_logged: bool,
     pub audit: Audit,
+}
+
+/// What an agent does when no valid organisation policy is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// Never provisioned: enforce the compiled-in baseline.
+    Builtin,
+    /// Enrolled: refuse to sanitize until a valid policy is back (fail closed).
+    Disabled,
+}
+
+pub fn fallback_for(enrolled: bool) -> Fallback {
+    if enrolled { Fallback::Disabled } else { Fallback::Builtin }
+}
+
+/// Engine for the built-in baseline on this machine.
+pub fn baseline_engine() -> Engine {
+    policy::build_engine(&policy::builtin_baseline(), Engine::default()).expect("the built-in baseline always compiles")
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -142,13 +167,10 @@ pub fn effective_settings(prefs: &UserPreferences, user: &UserPrefs, mode: &str)
     }
 }
 
-/// Decide whether a settings change from the UI is allowed. `prefs` is None when no valid policy is
-/// active (then nothing may change). Returns the user preference file to persist.
-pub fn authorize_settings(prefs: Option<&UserPreferences>, current: &Settings, current_autostart: bool, stored: &UserPrefs,
+/// Decide whether a settings change from the UI is allowed. `prefs` are the active policy's preferences
+/// (the baseline's when no organisation policy is active). Returns the user preference file to persist.
+pub fn authorize_settings(prefs: &UserPreferences, current: &Settings, current_autostart: bool, stored: &UserPrefs,
                           input: &SettingsInput) -> Result<UserPrefs, String> {
-    let Some(prefs) = prefs else {
-        return Err("Settings are locked: no valid organization policy is active".into());
-    };
     let denied = |what: &str| Err(format!("{what}: {MANAGED}"));
     if !input.patterns_file.trim().is_empty() {
         return denied("Patterns file");
@@ -188,7 +210,8 @@ pub fn authorize_settings(prefs: Option<&UserPreferences>, current: &Settings, c
 
 fn audit_event_for(kind: LoadErrorKind) -> (Event, Level) {
     match kind {
-        LoadErrorKind::NotFound => (Event::PolicyMissing, Level::Error),
+        // A bare install (built-in protection) is a supported state, not an error.
+        LoadErrorKind::NotFound => (Event::PolicyMissing, Level::Warning),
         LoadErrorKind::Signature | LoadErrorKind::NoTrustedKeys => (Event::SignatureInvalid, Level::Error),
         LoadErrorKind::UnsupportedSchema => (Event::UnsupportedSchema, Level::Error),
         LoadErrorKind::Rollback => (Event::RevisionRejected, Level::Error),
@@ -226,6 +249,8 @@ pub enum Reason {
     Startup,
     FileChanged,
     UserRequest,
+    /// The active policy reached `valid_until` while running.
+    Expired,
 }
 
 /// Initial state before the first load.
@@ -240,13 +265,14 @@ pub fn new_managed(app: &AppHandle) -> Managed {
         machine: MachineConfig::default(),
         last_output: None,
         personal_running: false,
+        baseline: false,
         refusal_logged: false,
         audit: Audit::new(local_dir(app).map(|d| d.join("logs"))),
     }
 }
 
 /// (Re)load the machine policy. On success the new engine is swapped in atomically; on failure an
-/// existing valid policy stays active (status `UpdateRejected`), otherwise sanitizing stays disabled.
+/// existing valid policy stays active (status `UpdateRejected`), otherwise the built-in baseline is enforced.
 pub fn reload(app: &AppHandle, reason: Reason) {
     // Watcher, --reload-policy and the UI can call this concurrently: one load at a time, so a slow load
     // of an older file can never finish after (and overwrite) a newer one.
@@ -289,8 +315,8 @@ pub fn reload(app: &AppHandle, reason: Reason) {
         let mut m = state.managed.lock().unwrap();
         m.machine = machine;
         m.last_attempt = Some(now);
-        m.refusal_logged = false;
         m.last_seen = file_hash;
+        m.refusal_logged = false;
         // Belt and braces: even if the persisted state was reset, never go below the active revision.
         let result = result.and_then(|loaded| match &m.active {
             Some(a) if loaded.mark < a.mark => Err(policy::LoadError::new(LoadErrorKind::Rollback, format!(
@@ -327,6 +353,7 @@ pub fn reload(app: &AppHandle, reason: Reason) {
                 m.status = Status::Valid;
                 m.message = format!("Policy {summary} is valid");
                 m.error_kind = None;
+                m.baseline = false;
                 // Swap the engine and the effective settings while holding the managed lock: no sanitize
                 // call can observe the new engine with the old policy summary or vice versa.
                 *state.engine.lock().unwrap() = Some(engine);
@@ -354,13 +381,48 @@ pub fn reload(app: &AppHandle, reason: Reason) {
                     m.error_kind = Some(e.kind);
                     m.audit.log(Level::Warning, Event::PolicyUpdateRejected, "Previous valid policy remains active");
                 } else {
+                    let was = (m.status, m.baseline, m.active.is_some());
                     m.active = None;
-                    m.status = if e.kind == LoadErrorKind::NotFound { Status::Missing } else { Status::Invalid };
+                    m.status = m_status_of(e.kind);
                     m.message = e.message.clone();
                     m.error_kind = Some(e.kind);
-                    *state.engine.lock().unwrap() = None;
+                    let fallback = fallback_for(m.machine.enrolled);
+                    match fallback {
+                        // Rejected policies are never partially applied: the compiled-in rules take over.
+                        Fallback::Builtin if !m.baseline => {
+                            *state.engine.lock().unwrap() = Some(baseline_engine());
+                            m.baseline = true;
+                            m.audit.log(Level::Warning, Event::BuiltinProtectionActive,
+                                        "No valid organization policy: built-in protection is enforced");
+                        }
+                        Fallback::Builtin => {}
+                        Fallback::Disabled => {
+                            *state.engine.lock().unwrap() = None;
+                            m.baseline = false;
+                            if was != (m.status, false, false) {
+                                m.audit.log(Level::Error, Event::ManagedPolicyUnavailable,
+                                            "Managed computer without a valid organization policy: sanitizing disabled (fail closed)");
+                            }
+                        }
+                    }
+                    let contact = contact_hint(&m.machine.support);
+                    let new_settings = effective_settings(&UserPreferences::default(), &read_prefs(app), "standard");
+                    let old_hotkey = std::mem::replace(&mut *state.settings.lock().unwrap(), new_settings.clone()).hotkey;
                     drop(m);
-                    crate::toast(app, "error", "Sanitizing disabled", format!("Organization policy problem: {}", e.message));
+                    if old_hotkey != new_settings.hotkey || reason == Reason::Startup {
+                        let ok = crate::register_hotkey(app, &new_settings.hotkey).is_ok();
+                        state.hotkey_ok.store(ok, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let changed = was != (m_status_of(e.kind), fallback == Fallback::Builtin, false);
+                    let notify = changed || matches!(reason, Reason::UserRequest | Reason::Expired);
+                    match fallback {
+                        Fallback::Disabled if notify => crate::toast(app, "error", "Sanitizing disabled",
+                            format!("This computer's organization policy cannot be enforced: {}. {contact}", e.message)),
+                        // Missing policy is the normal state of a new installation: no error toast for it.
+                        Fallback::Builtin if notify && e.kind != LoadErrorKind::NotFound => crate::toast(app, "error",
+                            "Organization policy problem", format!("Built-in protection is active. {contact}")),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -369,38 +431,70 @@ pub fn reload(app: &AppHandle, reason: Reason) {
     let _ = app.emit_to("main", "state-changed", ());
 }
 
+fn m_status_of(kind: LoadErrorKind) -> Status {
+    match kind {
+        LoadErrorKind::NotFound => Status::Missing,
+        LoadErrorKind::Expired => Status::Expired,
+        _ => Status::Invalid,
+    }
+}
+
+/// One line telling the user whom to contact ("Contact IT Service Desk - help@x - +1 555").
+pub fn contact_hint(s: &Support) -> String {
+    let parts: Vec<&str> = [s.contact.as_str(), s.email.as_str(), s.phone.as_str(), s.url.as_str()]
+        .into_iter().filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() { "Contact your IT department.".into() } else { format!("Contact {}.", parts.join(" - ")) }
+}
+
 fn prefs_name(app: &AppHandle) -> String {
     let state = app.state::<AppState>();
     let m = state.managed.lock().unwrap();
     m.active.as_ref().map(|a| a.policy.name.clone()).unwrap_or_default()
 }
 
-/// Gate for every sanitize path: valid, unexpired policy and input within the size limit.
+/// Gate for every sanitize path: an engine (organisation policy, or the baseline on a never-provisioned
+/// computer) and input within the size limit.
 pub fn check_can_sanitize(app: &AppHandle, len: usize) -> Result<(), String> {
     let state = app.state::<AppState>();
     let mut m = state.managed.lock().unwrap();
     let now = policy::now_unix();
-    let Some(active) = &m.active else {
-        let msg = format!("Sanitizing is disabled: {}", m.message);
+    if let Some(active) = &m.active {
+        if active.valid_until.is_some_and(|u| now >= u) {
+            let until = active.policy.valid_until.clone().unwrap_or_default();
+            m.audit.log(Level::Error, Event::PolicyExpiredAtRuntime, &format!("Active policy expired at {until}"));
+            m.active = None;
+            m.status = Status::Expired;
+            m.message = format!("The organization policy expired at {until}");
+            m.error_kind = Some(LoadErrorKind::Expired);
+            if fallback_for(m.machine.enrolled) == Fallback::Builtin {
+                m.audit.log(Level::Warning, Event::BuiltinProtectionActive, "No valid organization policy: built-in protection is enforced");
+                m.baseline = true;
+                *state.engine.lock().unwrap() = Some(baseline_engine());
+            } else {
+                m.audit.log(Level::Error, Event::ManagedPolicyUnavailable,
+                            "Managed computer without a valid organization policy: sanitizing disabled (fail closed)");
+                m.baseline = false;
+                *state.engine.lock().unwrap() = None;
+            }
+            // Re-evaluate in the background (preferences, hotkey, tray, UI).
+            let app = app.clone();
+            std::thread::spawn(move || reload(&app, Reason::Expired));
+        }
+    }
+    if !m.baseline && m.active.is_none() {
+        if m.status == Status::Starting {
+            return Err("ClipSanitizer is still starting; try again in a moment".into());
+        }
         if !m.refusal_logged {
             m.refusal_logged = true;
-            m.audit.log(Level::Warning, Event::SanitizeRefused, "Sanitize request refused: no valid organization policy");
+            m.audit.log(Level::Warning, Event::SanitizeRefused, "Sanitize request refused: no valid organization policy (managed computer)");
         }
-        return Err(msg);
-    };
-    if active.valid_until.is_some_and(|u| now >= u) {
-        let until = active.policy.valid_until.clone().unwrap_or_default();
-        m.audit.log(Level::Error, Event::PolicyExpiredAtRuntime, &format!("Active policy expired at {until}"));
-        m.active = None;
-        m.status = Status::Expired;
-        m.message = format!("The organization policy expired at {until}");
-        m.error_kind = Some(LoadErrorKind::Expired);
-        *state.engine.lock().unwrap() = None;
-        return Err(format!("Sanitizing is disabled: {}", m.message));
+        return Err(format!("Sanitizing is disabled: {}. {}", m.message, contact_hint(&m.machine.support)));
     }
-    if len as u64 > active.policy.security.max_input_bytes {
-        return Err(format!("Text is larger than the {} KB limit set by your organization; nothing was copied",
-                           active.policy.security.max_input_bytes / 1024));
+    let max = m.active.as_ref().map_or(policy::DEFAULT_MAX_INPUT_BYTES, |a| a.policy.security.max_input_bytes);
+    if len as u64 > max {
+        m.audit.log(Level::Warning, Event::SanitizeRefused, &format!("Sanitize request refused: input larger than {max} bytes"));
+        return Err(format!("Text is larger than the {} KB limit set by your organization; nothing was copied", max / 1024));
     }
     Ok(())
 }
@@ -408,7 +502,7 @@ pub fn check_can_sanitize(app: &AppHandle, len: usize) -> Result<(), String> {
 pub fn clipboard_fallback_allowed(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     let m = state.managed.lock().unwrap();
-    m.active.as_ref().is_some_and(|a| a.policy.security.allow_clipboard_fallback)
+    m.active.as_ref().is_none_or(|a| a.policy.security.allow_clipboard_fallback)
 }
 
 pub fn pause_allowed(app: &AppHandle) -> bool {
@@ -442,17 +536,16 @@ pub fn save_settings(app: &AppHandle, input: SettingsInput) -> Result<crate::Sta
     // No policy reload may interleave with the read-authorize-write below.
     let _serial = RELOAD.lock().unwrap_or_else(|e| e.into_inner());
     let state = app.state::<AppState>();
-    let prefs = state.managed.lock().unwrap().active.as_ref().map(|a| a.policy.user_preferences.clone());
+    let prefs = state.managed.lock().unwrap().active.as_ref().map(|a| a.policy.user_preferences.clone()).unwrap_or_default();
     let current = state.settings.lock().unwrap().clone();
     let stored = read_prefs(app);
-    let new_prefs = match authorize_settings(prefs.as_ref(), &current, trust::machine_autostart_registered(), &stored, &input) {
+    let new_prefs = match authorize_settings(&prefs, &current, trust::machine_autostart_registered(), &stored, &input) {
         Ok(p) => p,
         Err(e) => {
             state.managed.lock().unwrap().audit.log(Level::Warning, Event::ManagedSettingDenied, &e);
             return Err(e);
         }
     };
-    let prefs = prefs.expect("authorized implies a policy");
     let new = effective_settings(&prefs, &new_prefs, &current.mode);
     if new.hotkey != current.hotkey {
         if let Err(e) = crate::register_hotkey(app, &new.hotkey) {
@@ -474,6 +567,14 @@ pub fn save_settings(app: &AppHandle, input: SettingsInput) -> Result<crate::Sta
 pub struct ManagedView {
     pub status: Status,
     pub operational: bool,
+    /// `organization` (signed policy enforced), `builtin` (baseline, never-provisioned computer),
+    /// `error` (enrolled computer without a valid policy: sanitizing disabled) or `starting`.
+    pub protection: &'static str,
+    pub enrolled: bool,
+    /// The Policy Studio may be opened by this user on this computer (enabled by an administrator).
+    pub studio_available: bool,
+    /// IT contact: the active policy's, completed from the machine's registry values.
+    pub support: Support,
     pub message: String,
     pub policy_name: String,
     pub policy_id: String,
@@ -504,10 +605,25 @@ pub fn view(app: &AppHandle) -> ManagedView {
     let m = state.managed.lock().unwrap();
     let a = m.active.as_ref();
     let now = policy::now_unix();
-    let operational = a.is_some_and(|a| a.valid_until.is_none_or(|u| now < u));
+    let org_valid = a.is_some_and(|a| a.valid_until.is_none_or(|u| now < u));
+    // An expired policy is dropped on the next sanitize request; show what will apply then.
+    let protection = if org_valid {
+        "organization"
+    } else if m.baseline || (a.is_some() && !m.machine.enrolled) {
+        "builtin"
+    } else if m.status == Status::Starting {
+        "starting"
+    } else {
+        "error"
+    };
+    let prefs = a.filter(|_| org_valid).map(|a| a.policy.user_preferences.clone()).unwrap_or_default();
     ManagedView {
-        status: if a.is_some() && !operational { Status::Expired } else { m.status },
-        operational,
+        status: if a.is_some() && !org_valid { Status::Expired } else { m.status },
+        operational: matches!(protection, "organization" | "builtin"),
+        protection,
+        enrolled: m.machine.enrolled,
+        studio_available: crate::studio::authorize(&m.machine).is_ok(),
+        support: a.map(|a| a.policy.support.clone()).unwrap_or_default().or(&m.machine.support),
         message: m.message.clone(),
         policy_name: a.map(|a| a.policy.name.clone()).unwrap_or_default(),
         policy_id: a.map(|a| a.policy.policy_id.clone()).unwrap_or_default(),
@@ -523,10 +639,10 @@ pub fn view(app: &AppHandle) -> ManagedView {
         pinned_keys: m.machine.pinned,
         policy_path: m.machine.policy_path.display().to_string(),
         warnings: a.map(|a| a.warnings.clone()).unwrap_or_default(),
-        hotkey_configurable: a.is_some_and(|a| a.policy.user_preferences.hotkey.user_configurable),
-        paste_after_configurable: a.is_some_and(|a| a.policy.user_preferences.paste_after.user_configurable),
-        notifications_configurable: a.is_some_and(|a| a.policy.user_preferences.show_notifications.user_configurable),
-        allow_pause: a.is_some_and(|a| a.policy.security.allow_pause),
+        hotkey_configurable: prefs.hotkey.user_configurable,
+        paste_after_configurable: prefs.paste_after.user_configurable,
+        notifications_configurable: prefs.show_notifications.user_configurable,
+        allow_pause: a.filter(|_| org_valid).is_none_or(|a| a.policy.security.allow_pause),
         personal_running: m.personal_running,
         audit_log: m.audit.path().map(|p| p.display().to_string()).unwrap_or_default(),
         pending_version: trust::installed_enterprise_version()
@@ -678,13 +794,13 @@ mod tests {
             ("autostart", SettingsInput { autostart: false, ..base.clone() }),
         ];
         for (what, input) in attempts {
-            let r = authorize_settings(Some(&p), &cur, true, &UserPrefs::default(), &input);
+            let r = authorize_settings(&p, &cur, true, &UserPrefs::default(), &input);
             assert!(r.is_err(), "{what} change was allowed");
             assert!(r.unwrap_err().contains(MANAGED));
         }
         // Unchanged security fields + an allowed preference change pass.
         let ok = SettingsInput { show_toast: !cur.show_toast, ..base };
-        assert_eq!(authorize_settings(Some(&p), &cur, true, &UserPrefs::default(), &ok).unwrap().show_toast, Some(!cur.show_toast));
+        assert_eq!(authorize_settings(&p, &cur, true, &UserPrefs::default(), &ok).unwrap().show_toast, Some(!cur.show_toast));
     }
 
     #[test]
@@ -697,19 +813,43 @@ mod tests {
             SettingsInput { paste_after: !cur.paste_after, ..base.clone() },
             SettingsInput { show_toast: !cur.show_toast, ..base.clone() },
         ] {
-            assert!(authorize_settings(Some(&locked), &cur, false, &UserPrefs::default(), &input).is_err());
+            assert!(authorize_settings(&locked, &cur, false, &UserPrefs::default(), &input).is_err());
         }
         let open = prefs(true);
-        let r = authorize_settings(Some(&open), &cur, false, &UserPrefs::default(),
+        let r = authorize_settings(&open, &cur, false, &UserPrefs::default(),
                                    &SettingsInput { hotkey: "Ctrl+Shift+X".into(), ..base }).unwrap();
         assert_eq!(r.hotkey.as_deref(), Some("Ctrl+Shift+X"));
     }
 
     #[test]
-    fn nothing_changes_without_a_valid_policy() {
-        let cur = effective_settings(&UserPreferences::default(), &UserPrefs::default(), "standard");
-        let input = input_from(&cur, false);
-        assert!(authorize_settings(None, &cur, false, &UserPrefs::default(), &input).is_err());
+    fn builtin_protection_allows_preferences_but_never_security_settings() {
+        // No valid organisation policy: the baseline's preferences (user-configurable) apply.
+        let baseline = policy::builtin_baseline().user_preferences;
+        let cur = effective_settings(&baseline, &UserPrefs::default(), "standard");
+        let base = input_from(&cur, false);
+        let r = authorize_settings(&baseline, &cur, false, &UserPrefs::default(),
+                                   &SettingsInput { hotkey: "Ctrl+Shift+X".into(), ..base.clone() }).unwrap();
+        assert_eq!(r.hotkey.as_deref(), Some("Ctrl+Shift+X"));
+        for input in [
+            SettingsInput { mode: "strict".into(), ..base.clone() },
+            SettingsInput { patterns_file: r"C:\Users\me\rules.json".into(), ..base.clone() },
+            SettingsInput { check_updates: true, ..base.clone() },
+        ] {
+            assert!(authorize_settings(&baseline, &cur, false, &UserPrefs::default(), &input).is_err());
+        }
+    }
+
+    #[test]
+    fn only_never_provisioned_computers_fall_back_to_builtin_rules() {
+        assert_eq!(fallback_for(false), Fallback::Builtin);
+        assert_eq!(fallback_for(true), Fallback::Disabled);
+    }
+
+    #[test]
+    fn contact_hint_lists_what_it_has() {
+        assert_eq!(contact_hint(&Support::default()), "Contact your IT department.");
+        let s = Support { contact: "IT Service Desk".into(), phone: "ext. 4357".into(), ..Default::default() };
+        assert_eq!(contact_hint(&s), "Contact IT Service Desk - ext. 4357.");
     }
 
     #[test]

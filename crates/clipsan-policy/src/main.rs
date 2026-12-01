@@ -216,6 +216,7 @@ fn summary_json(l: &policy::LoadedPolicy) -> serde_json::Value {
         "valid_from": p.valid_from, "valid_until": p.valid_until, "min_agent_version": p.min_agent_version,
         "mode": p.sanitization.mode.as_str(), "key_id": l.key_id, "payload_sha256": l.payload_sha256,
         "include_rules": p.include_rules.len(), "exclude_rules": p.exclude_rules.len(), "warnings": l.warnings,
+        "support": p.support,
     })
 }
 
@@ -286,6 +287,7 @@ fn cmd_inspect(a: &Args) -> Res {
         "mandatory_rules": p.mandatory_rules,
         "include_rules": p.include_rules.iter().map(|r| &r.id).collect::<Vec<_>>(),
         "exclude_rules": p.exclude_rules.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        "support": p.support,
         "metadata": p.metadata,
     });
     if a.flag("json") {
@@ -341,6 +343,8 @@ fn cmd_machine_status(a: &Args) -> Res {
         "trusted_keys": keys, "rejected_key_entries": cfg.rejected_keys, "pinned_build": cfg.pinned,
         "minimum_revision": {"epoch": cfg.floor.epoch, "revision": cfg.floor.revision},
         "required_policy_id": cfg.required_policy_id, "enterprise_installed": trust::enterprise_installed(),
+        "installed_version": trust::installed_enterprise_version(),
+        "enrolled": cfg.enrolled, "policy_studio_enabled": cfg.policy_studio,
     });
     // Always JSON; --json is accepted for symmetry with the other commands.
     let _ = a.flag("json");

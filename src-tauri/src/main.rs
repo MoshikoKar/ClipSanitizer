@@ -11,6 +11,8 @@
 mod audit;
 #[cfg(feature = "enterprise")]
 mod managed;
+#[cfg(feature = "enterprise")]
+mod studio;
 #[cfg(not(feature = "enterprise"))]
 mod update;
 mod flow;
@@ -82,7 +84,7 @@ impl Default for Settings {
 }
 
 struct AppState {
-    /// `None` = sanitizing disabled (Enterprise without a valid policy). Personal always has an engine.
+    /// `None` only while Enterprise is starting (before the policy / baseline is loaded). Personal always has one.
     engine: Mutex<Option<Engine>>,
     settings: Mutex<Settings>,
     load_message: Mutex<String>,
@@ -205,15 +207,15 @@ fn fresh_salt() -> [u8; 32] {
     salt
 }
 
-/// The single sanitize path used by the hotkey, the tray and the window. Enterprise: refuses without a
-/// valid unexpired policy, over the size limit, or when a rule could not finish (fail closed).
+/// The single sanitize path used by the hotkey, the tray and the window. Enterprise: refuses over the size
+/// limit or when a rule could not finish (fail closed); without a valid policy the built-in baseline applies.
 fn sanitize_checked(app: &AppHandle, text: &str) -> Result<SanitizeResult, String> {
     #[cfg(feature = "enterprise")]
     managed::check_can_sanitize(app, text.len())?;
     let state = app.state::<AppState>();
     let result = {
         let guard = state.engine.lock().unwrap();
-        let engine = guard.as_ref().ok_or("Sanitizing is disabled: no valid organization policy")?;
+        let engine = guard.as_ref().ok_or("ClipSanitizer is still starting; try again in a moment")?;
         engine.sanitize(text, &fresh_salt())
     };
     #[cfg(feature = "enterprise")]
@@ -483,7 +485,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(feature = "enterprise")]
 fn policy_label(app: &AppHandle) -> String {
     let v = managed::view(app);
-    if v.operational { format!("Policy: {} (rev {})", v.policy_name, v.revision) } else { "Policy: NOT VALID - sanitizing disabled".into() }
+    match v.protection {
+        "organization" => format!("Policy: {} (rev {})", v.policy_name, v.revision),
+        "builtin" => "Policy: none - built-in protection".into(),
+        "error" => "Policy: NOT VALID - sanitizing disabled".into(),
+        _ => "Policy: checking...".into(),
+    }
 }
 
 /// Enterprise: refresh the tray's policy line and tooltip after a (re)load.
@@ -500,7 +507,11 @@ fn refresh_tray(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("tray") {
         let v = managed::view(app);
         let hk = app.state::<AppState>().settings.lock().unwrap().hotkey.clone();
-        let tip = if v.operational { format!("{APP_TITLE} - select text and press {hk}") } else { format!("{APP_TITLE} - sanitizing disabled (policy)") };
+        let tip = match v.protection {
+            "organization" => format!("{APP_TITLE} - select text and press {hk}"),
+            "error" => format!("{APP_TITLE} - sanitizing disabled (organization policy problem)"),
+            _ => format!("{APP_TITLE} (built-in protection) - select text and press {hk}"),
+        };
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -753,6 +764,13 @@ fn handle_control_args(app: &AppHandle, args: &[String]) -> bool {
         std::thread::spawn(move || managed::reload(&app, managed::Reason::UserRequest));
         return true;
     }
+    #[cfg(feature = "enterprise")]
+    if args.iter().any(|a| a == "--studio") {
+        // Off the event-loop thread: creating a window there can deadlock on Windows.
+        let app = app.clone();
+        std::thread::spawn(move || studio::open(&app));
+        return true;
+    }
     false
 }
 
@@ -764,7 +782,9 @@ fn main() {
     }));
     #[cfg(not(feature = "enterprise"))]
     let builder = builder.plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])));
-    builder
+    #[cfg(feature = "enterprise")]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    let builder = builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -867,12 +887,19 @@ fn main() {
                     }
                 }
                 let v = managed::view(&handle);
-                if v.operational {
-                    let hk = state.settings.lock().unwrap().hotkey.clone();
+                let hk = state.settings.lock().unwrap().hotkey.clone();
+                if v.protection == "organization" {
                     toast(&handle, "info", "ClipSanitizer Enterprise is running",
                           format!("Policy '{}' rev {} · press {hk}", v.policy_name, v.revision));
-                } else {
+                } else if v.protection == "builtin" && v.status == managed::Status::Missing {
+                    toast(&handle, "info", "ClipSanitizer Enterprise is running",
+                          format!("Built-in protection (no organization policy yet) · press {hk}"));
+                } else if v.protection == "error" {
                     show_main(&handle);
+                }
+                // Any other state already raised an "Organization policy problem" notification.
+                if args.iter().any(|a| a == "--studio") {
+                    studio::open(&handle);
                 }
             }
 
@@ -890,10 +917,22 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            get_state, sanitize_text, copy_text, paste_text, set_pattern_enabled, save_settings,
-            reload_patterns, open_patterns_file, show_main_window
-        ])
+        ;
+    #[cfg(not(feature = "enterprise"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_state, sanitize_text, copy_text, paste_text, set_pattern_enabled, save_settings,
+        reload_patterns, open_patterns_file, show_main_window
+    ]);
+    #[cfg(feature = "enterprise")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_state, sanitize_text, copy_text, paste_text, set_pattern_enabled, save_settings,
+        reload_patterns, open_patterns_file, show_main_window,
+        studio::studio_open, studio::studio_get, studio::studio_check, studio::studio_test, studio::studio_new,
+        studio::studio_import, studio::studio_key_create, studio::studio_key_import, studio::studio_key_backup,
+        studio::studio_pick_msi, studio::studio_pick_out, studio::studio_build, studio::studio_show_package,
+        studio::studio_install_here
+    ]);
+    builder
         .run(tauri::generate_context!())
         .expect("error while running ClipSanitizer");
 }

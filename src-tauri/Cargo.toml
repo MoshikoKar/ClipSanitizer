@@ -15,6 +15,8 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
+# Enterprise Policy Studio only (native open / save / folder dialogs).
+tauri-plugin-dialog = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
@@ -24,13 +26,17 @@ arboard = "3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_EventLog",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -40,4 +46,4 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 # Compile-time edition switch. Enterprise: signed organisation policy, locked settings, no GitHub
 # updater (the update module is not even compiled in). Cannot be toggled by any configuration file.
-enterprise = []
+enterprise = ["dep:tauri-plugin-dialog"]

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClipSanitizer Policy Studio</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body class="studio">
+  <header class="bar">
+    <div class="brand">
+      <img src="icon.png" alt="" width="22" height="22">
+      <span>Policy Studio</span>
+      <span class="version" id="version"></span>
+    </div>
+    <div class="hint" id="draft-state">Loading...</div>
+    <button class="ghost" id="new">New policy</button>
+    <button class="ghost" id="import">Open existing policy...</button>
+  </header>
+
+  <div class="studio-body">
+    <div class="form" id="form">
+      <section class="card">
+        <h2><span class="step">1</span> Organization</h2>
+        <div class="fields two">
+          <label>Organization name <input id="organization" maxlength="200" placeholder="Contoso Ltd"></label>
+          <label>Policy name <small>shown to users</small><input id="name" maxlength="200"></label>
+        </div>
+        <p class="note">Policy ID <code id="policy-id"></code> · revision <span id="revision"></span>
+          <small>(set automatically: every package you build gets the next revision)</small></p>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">2</span> IT support contact <small>shown to users in the agent and in every warning</small></h2>
+        <div class="fields two">
+          <label>Team or person <input id="s-contact" maxlength="200" placeholder="IT Service Desk"></label>
+          <label>E-mail <input id="s-email" maxlength="200" placeholder="servicedesk@contoso.com"></label>
+          <label>Phone <input id="s-phone" maxlength="200" placeholder="+1 555 0100 ext. 4357"></label>
+          <label>Portal / ticket page <input id="s-url" maxlength="200" placeholder="https://servicedesk.contoso.com"></label>
+          <label class="span2">Message to users <input id="s-message" maxlength="500" placeholder="Open a ticket in the 'Security tools' category to request a rule change."></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">3</span> Built-in protection</h2>
+        <div class="fields two">
+          <label>Mode
+            <select id="mode">
+              <option value="standard">Standard - secrets, credentials, personal data</option>
+              <option value="strict">Strict - also every URL host, system paths, the organization name</option>
+            </select>
+          </label>
+          <label>Find a rule <input id="rule-filter" type="search" placeholder="Filter built-in rules..."></label>
+        </div>
+        <p class="note">Credential rules are always on and cannot be turned off. Untick a rule to turn it off for everyone.</p>
+        <div class="builtin" id="builtin"></div>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">4</span> Always hide <small>organization-specific values: project names, internal domains, IDs</small></h2>
+        <table class="rules" id="include-table">
+          <thead><tr><th>Type</th><th>Value</th><th>Label <small>(shown to users)</small></th><th>Replace with</th><th title="Same value always becomes the same token">Pseudonym</th><th>On</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <button class="ghost" id="add-include">+ Add value to hide</button>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">5</span> Never hide <small>exceptions, e.g. public product names or build numbers</small></h2>
+        <p class="note">Exceptions never apply to passwords, keys and other credentials.</p>
+        <table class="rules" id="exclude-table">
+          <thead><tr><th>Type</th><th>Value</th><th>Label</th><th>On</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <button class="ghost" id="add-exclude">+ Add exception</button>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">6</span> What users may change</h2>
+        <div class="prefs">
+          <label>Hotkey <input id="p-hotkey" readonly placeholder="Click, then press keys"></label>
+          <label class="check"><input type="checkbox" id="p-hotkey-user"> users may choose their own hotkey</label>
+          <label class="check"><input type="checkbox" id="p-paste"> paste over the selection after sanitizing</label>
+          <label class="check"><input type="checkbox" id="p-paste-user"> users may change this</label>
+          <label class="check"><input type="checkbox" id="p-toast"> show a notification after sanitizing</label>
+          <label class="check"><input type="checkbox" id="p-toast-user"> users may change this</label>
+          <label class="check"><input type="checkbox" id="p-pause"> users may pause the hotkey from the tray</label>
+          <label class="check"><input type="checkbox" id="p-fallback"> with nothing selected, sanitize the clipboard instead</label>
+          <label>Largest text accepted <span class="inline"><input id="p-max" type="number" min="1" max="256" step="1"> MB</span></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2><span class="step">7</span> Validity <small>optional</small></h2>
+        <div class="fields two">
+          <label>Expires on <small>empty = never; after this date agents use the built-in protection</small><input id="valid-until" type="date"></label>
+          <label>Requires agent version or newer <input id="min-agent" placeholder="e.g. 0.3.0"></label>
+        </div>
+      </section>
+    </div>
+
+    <aside class="side">
+      <section class="card problems" id="problems-card">
+        <h2>Check</h2>
+        <ul id="problems"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Test</h2>
+        <textarea id="test-input" spellcheck="false" placeholder="Paste sample text: a config file, a log, an e-mail..."></textarea>
+        <pre id="test-output" class="output" tabindex="0"></pre>
+        <p class="note" id="test-summary"></p>
+      </section>
+
+      <section class="card publish">
+        <h2>Publish</h2>
+        <div class="kv">
+          <span>Signing key</span>
+          <div>
+            <div id="key-state"></div>
+            <div class="row">
+              <button class="ghost small" id="key-create">Create key</button>
+              <button class="ghost small" id="key-import">Import backup...</button>
+              <button class="ghost small" id="key-backup">Back up...</button>
+            </div>
+          </div>
+          <span>Installer</span>
+          <div><div id="msi-state" class="path"></div><button class="ghost small" id="pick-msi">Choose MSI...</button></div>
+          <span>Save to</span>
+          <div><div id="out-state" class="path"></div><button class="ghost small" id="pick-out">Change...</button></div>
+        </div>
+        <button class="primary wide" id="build">Build deployment package</button>
+        <div id="build-result" hidden>
+          <p class="ok-text" id="build-text"></p>
+          <div class="row">
+            <button class="ghost small" id="show-package">Open folder</button>
+            <button class="ghost small" id="install-here">Install on this computer...</button>
+          </div>
+        </div>
+        <p class="msg" id="publish-msg"></p>
+      </section>
+    </aside>
+  </div>
+  <script src="studio.js"></script>
+</body>
+</html>

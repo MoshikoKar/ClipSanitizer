@@ -159,6 +159,23 @@ The window shows the running version (`v0.x.y`, plus the build commit in **Detai
 has been installed but this instance still runs the old one, the status bar says so (*"Version x.y.z has
 been installed ... becomes active when you sign out"*), so neither users nor helpdesk are left guessing. The audit log records `VersionChanged` when a user's instance first starts with a new version.
 
+## Upgrading from 0.3.0 to 0.3.1
+
+0.3.1 is a normal major upgrade with the same UpgradeCode: run the new MSI, or the new
+`Install.cmd` / `-Action Install`, **over** 0.3.0. Do not uninstall first. CI installs the real 0.3.0
+MSI (built from its release commit), provisions trust and a policy, upgrades in place, and checks:
+
+- exactly one product is registered, and the registry, executable and `-Action Status` report 0.3.1;
+- `policy.json`, the trusted keys, the revision floor and the required policy ID are unchanged, and the
+  existing 0.3.0 policy stays valid;
+- the upgraded agent recognises the 0.3.0 deployment as **managed** (through its trusted keys), so it
+  fails closed rather than falling back to the built-in rules;
+- a 0.3.1 policy with a `support` section then activates, and a downgrade back to 0.3.0 is refused.
+
+Policies that use the new `support` section need agent 0.3.1: upgrade the agents first (or together, as
+a Policy Studio `Install.cmd` does), then deploy such a policy. A 0.3.0 agent refuses it, and if that
+computer is managed it shows Policy Error.
+
 ## Moving from Personal
 
 - Enterprise and Personal have different product identities, folders and settings, so installing

@@ -24,7 +24,7 @@ function renderState(s) {
   const disabled = enterprise && !m.operational;
   $("hint").classList.toggle("paused", s.paused || disabled || !s.hotkey_registered);
   $("hint").firstChild.textContent = disabled
-    ? "Sanitizing disabled - organization policy problem · hotkey "
+    ? (m.protection === "error" ? "Sanitizing disabled - organization policy problem · hotkey " : "Starting... · hotkey ")
     : !s.hotkey_registered
       ? "Hotkey not registered (used by another app?) · "
       : s.paused ? "Hotkey paused (tray menu) - " : "Select text anywhere and press ";
@@ -79,10 +79,16 @@ const STATUS_TEXT = {
   starting: "Checking",
   valid: "Policy valid",
   update_rejected: "Policy valid · update rejected",
-  missing: "No policy",
-  invalid: "Policy invalid",
-  expired: "Policy expired",
+  missing: "No organization policy installed",
+  invalid: "Organization policy not usable",
+  expired: "Organization policy expired",
 };
+
+// "IT Service Desk · help@example.com · +1 555 0100 · https://..." (plain text: links would navigate this window).
+function contactText(c) {
+  const parts = [c.contact, c.email, c.phone, c.url].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "";
+}
 
 function renderManaged() {
   const box = $("managed");
@@ -93,30 +99,50 @@ function renderManaged() {
   const m = state.managed;
   box.hidden = false;
   const ok = m.operational;
+  const org = m.protection === "organization";
+  const builtin = m.protection === "builtin";
+  const failed = m.protection === "error";
+  // Missing policy is a normal state (fresh install); a broken or expired one needs IT's attention.
+  const problem = builtin && m.status !== "missing";
   box.classList.toggle("bad", !ok);
-  box.classList.toggle("warn", ok && m.status === "update_rejected");
-  $("m-pill").textContent = ok ? (m.status === "update_rejected" ? STATUS_TEXT.update_rejected : "Sanitizer operational")
-                               : "Sanitizing disabled";
-  $("m-policy").textContent = m.policy_name ? `${m.policy_name}` : STATUS_TEXT[m.status] || m.status;
-  $("m-meta").textContent = m.policy_name
+  box.classList.toggle("warn", problem || (org && m.status === "update_rejected"));
+  box.classList.toggle("neutral", builtin && !problem);
+  $("m-pill").textContent = failed ? "Sanitizing disabled" : !ok ? "Starting"
+    : builtin ? "Built-in protection"
+    : m.status === "update_rejected" ? STATUS_TEXT.update_rejected : "Organization policy active";
+  $("m-policy").textContent = org ? m.policy_name : STATUS_TEXT[m.status] || m.status;
+  $("m-meta").textContent = org
     ? `revision ${m.revision}${m.revision_epoch ? ` (epoch ${m.revision_epoch})` : ""} · ${m.mode} mode · ${m.organization}`
-    : "";
+    : builtin ? "standard rules · credentials always protected" : "";
+  const contact = contactText(m.support);
+  $("m-studio-box").hidden = !m.studio_available;
   const msg = $("m-message");
-  const showMsg = !ok || m.status === "update_rejected" || m.personal_running || m.pending_version;
+  const showMsg = !ok || builtin || m.status === "update_rejected" || m.personal_running || m.pending_version;
   msg.hidden = !showMsg;
-  msg.textContent = !ok
-    ? `${m.message}. Nothing is sanitized until a valid policy is installed - contact your IT department.`
+  msg.textContent = failed
+    ? `${m.message}. This computer is managed by your organization, so nothing is sanitized until its policy can be enforced again${contact ? "" : " - contact your IT department"}.`
+    : !ok
+    ? m.message
+    : builtin && !problem
+      ? "No organization policy is installed yet. Passwords, keys, tokens and personal data are protected by the built-in rules; your IT department can add organization rules."
+    : problem
+      ? `The organization policy could not be used (${m.message}). Built-in protection stays active until IT fixes it${contact ? "" : " - contact your IT department"}.`
     : m.pending_version
       ? `Version ${m.pending_version} has been installed by your IT department. It becomes active when you sign out and back in (or restart); this window is still running v${state.version}.`
       : m.personal_running
         ? "ClipSanitizer Personal is also running in this session. Quit it from its tray icon to avoid duplicate hotkeys."
         : m.message;
+  const c = $("m-contact");
+  c.hidden = !contact || !(problem || failed || m.status === "update_rejected" || !$("m-details-box").hidden);
+  c.textContent = contact ? `IT support: ${contact}${m.support.message ? ` - ${m.support.message}` : ""}` : "";
 
   const rows = [
     ["Edition", "Enterprise (organization-managed)"],
     ["Application", `running · v${state.version} (build ${state.build_id})` + (m.pending_version ? ` · v${m.pending_version} installed, active after restart` : "")],
     ["Policy validation", STATUS_TEXT[m.status] || m.status],
-    ["Sanitizing", ok ? "enabled" : "disabled"],
+    ["Protection", org ? "managed: organization policy" : builtin ? "built-in rules (computer not managed yet)"
+      : failed ? "policy error: sanitizing disabled (managed computer, fail closed)" : "starting"],
+    ["Managed computer", m.enrolled ? "yes (provisioned by an administrator)" : "no"],
     ["Hotkey", state.hotkey_registered ? `${state.hotkey} available` : `${state.hotkey} NOT available`],
     ["Policy", m.policy_name ? `${m.policy_name} (${m.policy_id})` : "-"],
     ["Revision", m.policy_name ? `${m.revision}${m.revision_epoch ? ` · epoch ${m.revision_epoch}` : ""}` : "-"],
@@ -128,6 +154,7 @@ function renderManaged() {
     ["Trusted keys", m.trusted_key_ids.length ? m.trusted_key_ids.join(", ") + (m.pinned_keys ? " (built-in)" : "") : "none provisioned"],
     ["Policy file", m.policy_path || "-"],
     ["Audit log", m.audit_log || "-"],
+    ["IT support", contact || "not configured"],
   ];
   if (m.warnings.length) rows.push(["Policy warnings", m.warnings.join("; ")]);
   const dl = $("m-details");
@@ -145,7 +172,7 @@ function renderManaged() {
 function renderRuleSummary() {
   const ps = state.patterns;
   if (isEnterprise() && !state.managed.operational) {
-    $("rule-summary").textContent = "No rules active - sanitizing is disabled";
+    $("rule-summary").textContent = state.managed.protection === "error" ? "No rules active - sanitizing is disabled" : "Loading rules...";
     return;
   }
   const builtin = ps.filter((p) => p.builtin).length;
@@ -154,8 +181,9 @@ function renderRuleSummary() {
   if (isEnterprise()) {
     const mandatory = ps.filter((p) => p.tier === "mandatory").length;
     const org = ps.filter((p) => !p.builtin).length;
-    $("rule-summary").textContent =
-      `${active} active · ${mandatory} mandatory · ${org} organization rules` + (disabled ? ` · ${disabled} off by policy` : "");
+    $("rule-summary").textContent = state.managed.protection === "builtin"
+      ? `${active} active · ${mandatory} mandatory · built-in protection`
+      : `${active} active · ${mandatory} mandatory · ${org} organization rules` + (disabled ? ` · ${disabled} off by policy` : "");
     return;
   }
   $("rule-summary").textContent =
@@ -283,7 +311,8 @@ async function reload() {
   try {
     renderState(await invoke("reload_patterns"));
     if (isEnterprise()) {
-      settingsMsg(state.managed.operational ? "Policy reloaded" : state.managed.message, state.managed.operational ? "ok" : "error");
+      const org = state.managed.protection === "organization";
+      settingsMsg(org ? "Policy reloaded" : `Built-in protection: ${state.managed.message}`, org ? "ok" : "error");
     } else {
       settingsMsg(state.load_message, state.load_message.includes("not loaded") ? "error" : "ok");
     }
@@ -324,10 +353,12 @@ $("settings-btn").addEventListener("click", () => {
 
 // enterprise status details
 $("m-more").addEventListener("click", () => {
-  const d = $("m-details");
+  const d = $("m-details-box");
   d.hidden = !d.hidden;
   $("m-more").setAttribute("aria-expanded", String(!d.hidden));
+  renderManaged();
 });
+$("m-studio").addEventListener("click", () => invoke("studio_open").catch((e) => settingsMsg(String(e), "error")));
 $("m-reload").addEventListener("click", reload);
 
 // hotkey recorder: uses physical key codes, so it works with any keyboard layout

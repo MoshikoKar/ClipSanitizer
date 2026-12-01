@@ -12,9 +12,19 @@
                  provision the trusted key (-PublicKeyFile) and the signed policy (-PolicyFile).
       Uninstall  Remove the MSI. -RemovePolicy / -RemoveTrust also delete the policy folder / trust keys.
       SetTrust   Add a trusted policy-signing public key (fingerprint-checked) or remove one (-RemoveKeyId).
-      SetPolicy  Verify a signed policy against this machine's trust store, then atomically activate it.
+      SetPolicy  Verify a signed policy against this machine's trust store, then atomically activate it. The
+                 policy's IT support contact is copied to HKLM so users see it even if the policy breaks later.
       Restart    Gracefully restart the app in every signed-in user session (e.g. after an upgrade).
+      EnableStudio / DisableStudio
+                 Allow / forbid the Policy Studio on this computer (the IT administrator's workstation only;
+                 even when enabled it is limited to members of the local Administrators group).
       Status     Print installation / trust / policy state as JSON. Exit 0 only if installed AND policy valid.
+
+    Enrollment
+      SetTrust and SetPolicy mark the computer as managed (HKLM ...\Enterprise\Enrolled = 1). A managed agent
+      never falls back to the built-in rules: if its policy is later missing, expired, tampered with or rolled
+      back, it stops sanitizing (fail closed) until a valid policy is back. Only Uninstall -RemoveTrust
+      un-enrolls a computer.
 
     Exit codes
       0     success (or nothing to do)
@@ -35,7 +45,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Install", "Uninstall", "SetTrust", "SetPolicy", "Restart", "Status")]
+    [ValidateSet("Install", "Uninstall", "SetTrust", "SetPolicy", "Restart", "Status", "EnableStudio", "DisableStudio")]
     [string]$Action,
 
     [string]$MsiPath,
@@ -70,6 +80,7 @@ $ProcessName   = "ClipSanitizerEnterprise"
 $InstallKey    = "HKLM:\SOFTWARE\ClipSanitizer\Enterprise"
 $PolicyKey     = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise"
 $TrustKey      = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys"
+$SupportKey    = "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\Support"
 $DataDir       = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "ClipSanitizer\Enterprise"
 $PolicyName    = "policy.json"
 
@@ -283,6 +294,49 @@ function Initialize-RegistryKey([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
 }
 
+# The verified policy's `support` section (IT contact) is mirrored to HKLM: the agent shows it to users even
+# when no valid policy is active. A policy without a support section leaves existing values (e.g. GPO) alone.
+function Set-SupportContact([string]$VerifyJson) {
+    try { $info = $VerifyJson | ConvertFrom-Json } catch { return }
+    $prop = $info.PSObject.Properties["support"]
+    if (-not $prop -or -not $prop.Value) { return }
+    $support = $prop.Value
+    $names = [ordered]@{ contact = "Contact"; email = "Email"; phone = "Phone"; url = "Url"; message = "Message" }
+    $present = @($names.Keys | Where-Object { $support.PSObject.Properties[$_] -and $support.PSObject.Properties[$_].Value })
+    if ($present.Count -eq 0) { return }
+    Initialize-RegistryKey $SupportKey
+    foreach ($field in $names.Keys) {
+        $p = $support.PSObject.Properties[$field]
+        if ($p -and $p.Value) {
+            New-ItemProperty -LiteralPath $SupportKey -Name $names[$field] -Value ([string]$p.Value) -PropertyType String -Force | Out-Null
+        } elseif (Get-ItemProperty -LiteralPath $SupportKey -Name $names[$field] -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -LiteralPath $SupportKey -Name $names[$field]
+        }
+    }
+    Write-Log "IT support contact recorded for users ($($present -join ', '))"
+}
+
+# Managed-enrollment marker (see "Enrollment" above). HKLM\SOFTWARE\Policies is writable only by administrators.
+function Set-Enrolled {
+    Initialize-RegistryKey $PolicyKey
+    $cur = Get-ItemProperty -LiteralPath $PolicyKey -Name "Enrolled" -ErrorAction SilentlyContinue
+    if (-not $cur -or $cur.Enrolled -ne 1) {
+        New-ItemProperty -LiteralPath $PolicyKey -Name "Enrolled" -Value 1 -PropertyType DWord -Force | Out-Null
+        Write-Log "Computer enrolled for organization management (agents fail closed without a valid policy)"
+    }
+}
+
+function Set-PolicyStudio([bool]$Enable) {
+    Initialize-RegistryKey $PolicyKey
+    if ($Enable) {
+        New-ItemProperty -LiteralPath $PolicyKey -Name "PolicyStudio" -Value 1 -PropertyType DWord -Force | Out-Null
+        Write-Log "Policy Studio enabled on this computer (local Administrators only)"
+    } elseif (Get-ItemProperty -LiteralPath $PolicyKey -Name "PolicyStudio" -ErrorAction SilentlyContinue) {
+        Remove-ItemProperty -LiteralPath $PolicyKey -Name "PolicyStudio"
+        Write-Log "Policy Studio disabled on this computer"
+    }
+}
+
 # ------------------------------------------------------------------------------------------------ actions
 
 function Invoke-SetTrust {
@@ -308,6 +362,7 @@ function Invoke-SetTrust {
             New-ItemProperty -LiteralPath $TrustKey -Name $k.KeyId -Value $k.Base64 -PropertyType String -Force | Out-Null
             Write-Log "Provisioned trusted key $($k.KeyId) (fingerprint $($k.Fingerprint))"
         }
+        Set-Enrolled
         if ($RemoveOtherKeys) {
             foreach ($name in (Get-Item -LiteralPath $TrustKey).GetValueNames()) {
                 if ($name -and $name -ne $k.KeyId) {
@@ -333,7 +388,12 @@ function Invoke-SetPolicy {
     $newHash = (Get-FileHash -LiteralPath $PolicyFile -Algorithm SHA256).Hash
     if ((Test-Path -LiteralPath $target) -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $newHash) {
         $check = Invoke-PolicyVerify $tool $target
-        if ($check.ExitCode -eq 0) { Write-Log "Policy already active and valid (nothing to do)"; return $check.Output }
+        if ($check.ExitCode -eq 0) {
+            Write-Log "Policy already active and valid (nothing to do)"
+            Set-Enrolled
+            Set-SupportContact $check.Output
+            return $check.Output
+        }
     }
     # Stage inside the protected folder (same volume -> atomic replace), verify THE STAGED BYTES, then swap.
     $staged = Join-Path $DataDir ".policy.json.staged"
@@ -354,6 +414,8 @@ function Invoke-SetPolicy {
         Exit-With 31 "Could not activate the policy: $($_.Exception.Message)"
     }
     Write-Log "Policy activated: $($check.Output -replace '\s+', ' ')"
+    Set-Enrolled
+    Set-SupportContact $check.Output
     if ($SetRevisionFloor) {
         $info = $check.Output | ConvertFrom-Json
         Initialize-RegistryKey $PolicyKey
@@ -469,6 +531,16 @@ function Get-Status {
         $policyValid = ($check.ExitCode -eq 0)
         $verify = $check.Output
     }
+    $support = $null
+    if (Test-Path -LiteralPath $SupportKey) {
+        $support = Get-ItemProperty -LiteralPath $SupportKey | Select-Object -Property Contact, Email, Phone, Url, Message -ErrorAction SilentlyContinue
+    }
+    $enrolled = $false; $studio = $false
+    $pk = Get-ItemProperty -LiteralPath $PolicyKey -ErrorAction SilentlyContinue
+    if ($pk) {
+        $enrolled = [bool]($pk.PSObject.Properties["Enrolled"] -and $pk.Enrolled -eq 1)
+        $studio = [bool]($pk.PSObject.Properties["PolicyStudio"] -and $pk.PolicyStudio -eq 1)
+    }
     $keys = @()
     if (Test-Path -LiteralPath $TrustKey) { $keys = @((Get-Item -LiteralPath $TrustKey).GetValueNames() | Where-Object { $_ }) }
     $run = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name $ProductName -ErrorAction SilentlyContinue
@@ -486,6 +558,9 @@ function Get-Status {
         policy_valid        = $policyValid
         policy_verify       = $verify
         trusted_key_ids     = $keys
+        enrolled            = ($enrolled -or $keys.Count -gt 0)
+        policy_studio       = $studio
+        support_contact     = $support
         personal_installs   = @(Get-PersonalInstalls)
     }
 }
@@ -514,6 +589,14 @@ try {
             if (-not $PolicyFile) { Exit-With 2 "-PolicyFile is required for SetPolicy" }
             Invoke-SetPolicy | Out-Null
             Exit-With 0 "SetPolicy completed (running instances pick up the change automatically)"
+        }
+        "EnableStudio" {
+            Set-PolicyStudio $true
+            Exit-With 0 "Policy Studio enabled"
+        }
+        "DisableStudio" {
+            Set-PolicyStudio $false
+            Exit-With 0 "Policy Studio disabled"
         }
         "Restart" {
             if (-not (Get-InstalledProduct)) { Exit-With 40 "$ProductName is not installed" }

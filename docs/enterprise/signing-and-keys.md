@@ -136,3 +136,16 @@ wait for the next policy change or sign-in.
   (`-SetRevisionFloor`) after the clean policy is in place.
 - **Expired key:** keys do not expire by themselves. Use `valid_until` in policies to force periodic
   re-signing if your process requires it.
+
+## Where signing keys live
+
+| Tool | Private key storage | Protects against | Does not protect against |
+|---|---|---|---|
+| Policy Studio | `signing-key.dpapi` in the administrator's profile: DPAPI (CurrentUser), folder ACL limited to that user and SYSTEM | Other Windows users, other computers, offline copies of the disk or backups | Any code running as the same Windows user (DPAPI decrypts for that user on request) |
+| `clipsan-policy keygen` | A plain JSON file wherever you write it | Whatever protects that location (BitLocker, an offline USB stick, a vault) | Anyone who can read the file |
+
+DPAPI protects stored key material. It is **not** a barrier against malware or scripts running in the
+administrator's own session: they can decrypt the key or use the Studio directly. Keep the signing
+account and workstation dedicated and clean, or sign offline with `clipsan-policy sign`. Private keys are
+never embedded in the agent, the MSI, the AdminKit or a deployment package; only public keys are
+distributed. `build.ps1` refuses to package an AdminKit that contains private key or signed policy files, and every Policy Studio package is checked for private key material by a unit test.
