@@ -6,13 +6,29 @@ let state = null;
 let lastResult = null;
 let lastCounts = {};
 
+const isEnterprise = () => state && state.edition === "enterprise";
+const MANAGED = "Managed by your organization";
+
 // ---------------------------------------------------------------- rendering
 
 function renderState(s) {
   state = s;
+  const enterprise = isEnterprise();
+  const m = s.managed;
+  $("brand-name").textContent = enterprise ? "ClipSanitizer Enterprise" : "Clip Sanitizer";
+  document.title = $("brand-name").textContent;
+  $("version").textContent = s.version ? `v${s.version}` : "";
+  $("edition-badge").hidden = !enterprise;
+
   $("hint-key").textContent = s.hotkey;
-  $("hint").classList.toggle("paused", s.paused);
-  $("hint").firstChild.textContent = s.paused ? "Hotkey paused (tray menu) - " : "Select text anywhere and press ";
+  const disabled = enterprise && !m.operational;
+  $("hint").classList.toggle("paused", s.paused || disabled || !s.hotkey_registered);
+  $("hint").firstChild.textContent = disabled
+    ? "Sanitizing disabled - organization policy problem · hotkey "
+    : !s.hotkey_registered
+      ? "Hotkey not registered (used by another app?) · "
+      : s.paused ? "Hotkey paused (tray menu) - " : "Select text anywhere and press ";
+
   $("hotkey").value = s.hotkey;
   $("paste-after").checked = s.paste_after;
   $("show-toast").checked = s.show_toast;
@@ -22,24 +38,143 @@ function renderState(s) {
   $("mode").value = s.mode === "strict" ? "strict" : "standard";
   $("patterns-file").value = s.patterns_file;
   $("patterns-file").placeholder = s.patterns_path;
-  $("load-msg").textContent = s.load_message;
-  $("version").textContent = s.version ? `v${s.version}` : "";
+  $("load-msg").textContent = enterprise ? "" : s.load_message;
+  renderEditionControls();
+  renderManaged();
   renderPatterns();
+}
+
+// Personal: everything editable. Enterprise: security settings hidden or read-only, harmless preferences
+// editable only where the policy allows it. (The backend enforces the same rules; this only mirrors them.)
+function renderEditionControls() {
+  const enterprise = isEnterprise();
+  const m = state.managed || {};
+  for (const id of ["patterns-file-row", "check-updates-row", "update-channel-row", "open-patterns"]) {
+    $(id).hidden = enterprise;
+  }
+  $("reload").textContent = enterprise ? "Reload policy" : "Reload patterns";
+  $("settings-managed-note").hidden = !enterprise;
+  $("mode").disabled = enterprise;
+  $("mode-note").hidden = !enterprise;
+  $("autostart").disabled = enterprise;
+  $("autostart-label").textContent = enterprise ? "Starts at sign-in (managed)" : "Start with Windows";
+  const lock = (id, configurable) => {
+    const el = $(id);
+    el.disabled = enterprise && !configurable;
+    const label = el.closest("label");
+    if (label) label.title = el.disabled ? MANAGED : "";
+  };
+  lock("hotkey", m.hotkey_configurable);
+  lock("paste-after", m.paste_after_configurable);
+  lock("show-toast", m.notifications_configurable);
+  $("hotkey-note").textContent = enterprise && !m.hotkey_configurable
+    ? MANAGED
+    : "Click the box and press the new combination.";
+  const canSave = !enterprise || (m.operational && (m.hotkey_configurable || m.paste_after_configurable || m.notifications_configurable));
+  $("save-settings").disabled = !canSave;
+  $("sanitize").disabled = enterprise && !m.operational;
+}
+
+const STATUS_TEXT = {
+  starting: "Checking",
+  valid: "Policy valid",
+  update_rejected: "Policy valid · update rejected",
+  missing: "No policy",
+  invalid: "Policy invalid",
+  expired: "Policy expired",
+};
+
+function renderManaged() {
+  const box = $("managed");
+  if (!isEnterprise()) {
+    box.hidden = true;
+    return;
+  }
+  const m = state.managed;
+  box.hidden = false;
+  const ok = m.operational;
+  box.classList.toggle("bad", !ok);
+  box.classList.toggle("warn", ok && m.status === "update_rejected");
+  $("m-pill").textContent = ok ? (m.status === "update_rejected" ? STATUS_TEXT.update_rejected : "Sanitizer operational")
+                               : "Sanitizing disabled";
+  $("m-policy").textContent = m.policy_name ? `${m.policy_name}` : STATUS_TEXT[m.status] || m.status;
+  $("m-meta").textContent = m.policy_name
+    ? `revision ${m.revision}${m.revision_epoch ? ` (epoch ${m.revision_epoch})` : ""} · ${m.mode} mode · ${m.organization}`
+    : "";
+  const msg = $("m-message");
+  const showMsg = !ok || m.status === "update_rejected" || m.personal_running || m.pending_version;
+  msg.hidden = !showMsg;
+  msg.textContent = !ok
+    ? `${m.message}. Nothing is sanitized until a valid policy is installed - contact your IT department.`
+    : m.pending_version
+      ? `Version ${m.pending_version} has been installed by your IT department. It becomes active when you sign out and back in (or restart); this window is still running v${state.version}.`
+      : m.personal_running
+        ? "ClipSanitizer Personal is also running in this session. Quit it from its tray icon to avoid duplicate hotkeys."
+        : m.message;
+
+  const rows = [
+    ["Edition", "Enterprise (organization-managed)"],
+    ["Application", `running · v${state.version} (build ${state.build_id})` + (m.pending_version ? ` · v${m.pending_version} installed, active after restart` : "")],
+    ["Policy validation", STATUS_TEXT[m.status] || m.status],
+    ["Sanitizing", ok ? "enabled" : "disabled"],
+    ["Hotkey", state.hotkey_registered ? `${state.hotkey} available` : `${state.hotkey} NOT available`],
+    ["Policy", m.policy_name ? `${m.policy_name} (${m.policy_id})` : "-"],
+    ["Revision", m.policy_name ? `${m.revision}${m.revision_epoch ? ` · epoch ${m.revision_epoch}` : ""}` : "-"],
+    ["Mode", m.mode || "-"],
+    ["Valid until", m.valid_until || (m.policy_name ? "no expiry" : "-")],
+    ["Last successful load", m.last_load || "-"],
+    ["Last check", m.last_attempt || "-"],
+    ["Signing key", m.key_id || "-"],
+    ["Trusted keys", m.trusted_key_ids.length ? m.trusted_key_ids.join(", ") + (m.pinned_keys ? " (built-in)" : "") : "none provisioned"],
+    ["Policy file", m.policy_path || "-"],
+    ["Audit log", m.audit_log || "-"],
+  ];
+  if (m.warnings.length) rows.push(["Policy warnings", m.warnings.join("; ")]);
+  const dl = $("m-details");
+  dl.replaceChildren();
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = v;
+    dl.append(dt, dd);
+  }
 }
 
 // Built-in vs custom rules, and how many actually run (enabled, and Strict-only rules only in Strict mode).
 function renderRuleSummary() {
   const ps = state.patterns;
+  if (isEnterprise() && !state.managed.operational) {
+    $("rule-summary").textContent = "No rules active - sanitizing is disabled";
+    return;
+  }
   const builtin = ps.filter((p) => p.builtin).length;
   const disabled = ps.filter((p) => !p.enabled).length;
   const active = ps.filter((p) => p.enabled && (!p.strict_only || state.mode === "strict")).length;
+  if (isEnterprise()) {
+    const mandatory = ps.filter((p) => p.tier === "mandatory").length;
+    const org = ps.filter((p) => !p.builtin).length;
+    $("rule-summary").textContent =
+      `${active} active · ${mandatory} mandatory · ${org} organization rules` + (disabled ? ` · ${disabled} off by policy` : "");
+    return;
+  }
   $("rule-summary").textContent =
     `${builtin} built-in + ${ps.length - builtin} custom rules · ${active} active` + (disabled ? ` · ${disabled} disabled` : "");
+}
+
+function badgeFor(p) {
+  if (isEnterprise()) {
+    if (p.tier === "mandatory") return "mandatory";
+    if (p.tier === "include") return "organization";
+    return "";
+  }
+  return p.builtin ? "" : "custom";
 }
 
 function renderPatterns() {
   if (!state) return;
   renderRuleSummary();
+  const enterprise = isEnterprise();
   const q = $("filter").value.trim().toLowerCase();
   const list = $("pattern-list");
   list.replaceChildren();
@@ -47,23 +182,32 @@ function renderPatterns() {
     if (q && !p.name.toLowerCase().includes(q)) continue;
     const li = document.createElement("li");
     li.className = p.enabled ? "" : "off";
-    li.title = `${p.comment || ""}\npriority ${p.priority}${p.hash ? " · hashed" : ""}${p.builtin ? " · built-in" : " · from patterns file"}\n${p.regex}`;
+    const source = enterprise ? (p.builtin ? "built-in" : "organization policy") : (p.builtin ? "built-in" : "from patterns file");
+    li.title = `${p.comment || ""}\npriority ${p.priority}${p.hash ? " · hashed" : ""} · ${source}` +
+      (enterprise ? `\n${MANAGED}` : `\n${p.regex}`);
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = p.enabled;
-    box.setAttribute("aria-label", `Enable ${p.name}`);
+    box.disabled = enterprise;
+    box.setAttribute("aria-label", enterprise ? `${p.name} (${MANAGED})` : `Enable ${p.name}`);
     box.addEventListener("change", async () => {
-      p.enabled = box.checked;
+      try {
+        await invoke("set_pattern_enabled", { name: p.name, enabled: box.checked });
+        p.enabled = box.checked;
+      } catch (e) {
+        box.checked = p.enabled;
+        $("summary").textContent = String(e);
+      }
       li.className = p.enabled ? "" : "off";
       renderRuleSummary();
-      await invoke("set_pattern_enabled", { name: p.name, enabled: p.enabled });
     });
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = p.name;
     const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.textContent = p.builtin ? "" : "custom";
+    const b = badgeFor(p);
+    badge.className = "badge" + (b === "mandatory" ? " lock" : "");
+    badge.textContent = b;
     const hits = document.createElement("span");
     hits.className = "hits";
     hits.textContent = lastCounts[p.name] || "";
@@ -96,6 +240,13 @@ function renderResult(r) {
   renderPatterns();
 }
 
+function clearResult(message) {
+  lastResult = null;
+  $("output").replaceChildren();
+  $("copy").disabled = true;
+  $("summary").textContent = message || "";
+}
+
 function settingsMsg(text, kind = "") {
   const el = $("settings-msg");
   el.textContent = text;
@@ -110,7 +261,12 @@ async function sanitize() {
     $("summary").textContent = "Paste or type some text first";
     return;
   }
-  renderResult(await invoke("sanitize_text", { text }));
+  try {
+    renderResult(await invoke("sanitize_text", { text }));
+  } catch (e) {
+    // Never show (or allow copying) anything as "sanitized" when the backend refused.
+    clearResult(String(e));
+  }
 }
 
 async function copyOutput() {
@@ -123,14 +279,24 @@ async function copyOutput() {
   }
 }
 
+async function reload() {
+  try {
+    renderState(await invoke("reload_patterns"));
+    if (isEnterprise()) {
+      settingsMsg(state.managed.operational ? "Policy reloaded" : state.managed.message, state.managed.operational ? "ok" : "error");
+    } else {
+      settingsMsg(state.load_message, state.load_message.includes("not loaded") ? "error" : "ok");
+    }
+  } catch (e) {
+    settingsMsg(String(e), "error");
+  }
+}
+
 $("sanitize").addEventListener("click", sanitize);
 $("copy").addEventListener("click", copyOutput);
 $("clear").addEventListener("click", () => {
   $("input").value = "";
-  $("output").replaceChildren();
-  $("summary").textContent = "";
-  $("copy").disabled = true;
-  lastResult = null;
+  clearResult("");
   lastCounts = {};
   renderPatterns();
   $("input").focus();
@@ -156,9 +322,18 @@ $("settings-btn").addEventListener("click", () => {
   settingsMsg("");
 });
 
+// enterprise status details
+$("m-more").addEventListener("click", () => {
+  const d = $("m-details");
+  d.hidden = !d.hidden;
+  $("m-more").setAttribute("aria-expanded", String(!d.hidden));
+});
+$("m-reload").addEventListener("click", reload);
+
 // hotkey recorder: uses physical key codes, so it works with any keyboard layout
 $("hotkey").addEventListener("keydown", (e) => {
   e.preventDefault();
+  if ($("hotkey").disabled) return;
   if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
   const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Super"].filter(Boolean);
   let key = e.code.replace(/^Key/, "").replace(/^Digit/, "");
@@ -188,13 +363,11 @@ $("save-settings").addEventListener("click", async () => {
     settingsMsg("Saved", "ok");
   } catch (e) {
     settingsMsg(String(e), "error");
+    renderState(await invoke("get_state"));
   }
 });
 $("open-patterns").addEventListener("click", () => invoke("open_patterns_file").catch((e) => settingsMsg(String(e), "error")));
-$("reload").addEventListener("click", async () => {
-  renderState(await invoke("reload_patterns"));
-  settingsMsg(state.load_message, state.load_message.includes("not loaded") ? "error" : "ok");
-});
+$("reload").addEventListener("click", reload);
 
 // ---------------------------------------------------------------- events from the hotkey / tray
 

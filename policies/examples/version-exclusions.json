@@ -1,0 +1,43 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-exclusions",
+  "name": "Contoso approved non-sensitive values",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "created": "2026-11-30T00:00:00Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": { "mode": "strict" },
+  "exclude_rules": [
+    {
+      "id": "agent-version",
+      "name": "Contoso Agent version",
+      "description": "Four-part agent versions look like IPv4 addresses; keep them only right after the product name.",
+      "type": "regex",
+      "expression": "\\bContoso Agent (?P<value>\\d+(?:\\.\\d+){1,3})\\b",
+      "examples": [
+        { "input": "Contoso Agent 10.4.0.12 started on 10.4.0.12", "expected": "Contoso Agent 10.4.0.12 started on <IP>" }
+      ]
+    },
+    {
+      "id": "build-sha",
+      "name": "Build commit hash",
+      "description": "Git commit ids are long hex strings that the HighEntropy heuristic would hide.",
+      "type": "key_value",
+      "expression": "build_sha",
+      "examples": [
+        { "input": "build_sha=4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39", "expected": "build_sha=4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39" }
+      ]
+    },
+    {
+      "id": "public-docs",
+      "name": "Public documentation host",
+      "description": "Strict mode hides every URL host; links to public vendor documentation stay readable.",
+      "type": "domain",
+      "expression": "learn.microsoft.com",
+      "examples": [
+        { "input": "See https://learn.microsoft.com/windows and https://intranet.contoso.example/x", "expected": "See https://learn.microsoft.com/windows and https://<HOST>/x" }
+      ]
+    }
+  ]
+}

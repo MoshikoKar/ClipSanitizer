@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ClipSanitizer Enterprise MSI additions (merged into Tauri's WiX template via
+  bundle.windows.wix.fragmentPaths / componentGroupRefs in tauri.enterprise.conf.json).
+
+  - HKLM\SOFTWARE\ClipSanitizer\Enterprise: InstallDir + Version (detection, Personal step-aside).
+  - HKLM Run entry so every user session starts its own instance at sign-in (AUTOSTART=0 disables).
+  - C:\ProgramData\ClipSanitizer\Enterprise with a protected ACL: SYSTEM + Administrators full
+    control, Users read-only (no inheritance from ProgramData, which lets Users create files).
+    Set with icacls and well-known SIDs so it works on every Windows display language (/L: links are
+    never followed). icacls does not change the owner: if a standard user pre-created the folder, the
+    agent refuses the policy (it checks what the user may modify) until Deploy-ClipSanitizerEnterprise.ps1
+    -Action SetPolicy (or Install -PolicyFile) moves the untrusted folder aside and recreates it.
+  - "ClipSanitizer Enterprise" Application event log source (message file: EventCreate.exe,
+    which formats event ids 1-1000 as the plain message text).
+
+  The policy file and the trusted keys (HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise) are NOT
+  owned by the MSI, so upgrades and repairs never remove or replace them.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <Property Id="AUTOSTART" Value="1" Secure="yes" />
+
+    <DirectoryRef Id="TARGETDIR">
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="CSDataRoot" Name="ClipSanitizer">
+          <Directory Id="CSEnterpriseData" Name="Enterprise" />
+        </Directory>
+      </Directory>
+    </DirectoryRef>
+
+    <ComponentGroup Id="ClipSanitizerEnterprise">
+      <Component Id="CSMachineRegistration" Directory="INSTALLDIR" Guid="9406718B-B6F5-48E9-AB17-7231CF5D64B1" Win64="yes">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\ClipSanitizer\Enterprise">
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="[ProductVersion]" />
+          <RegistryValue Name="ExePath" Type="string" Value="[INSTALLDIR]ClipSanitizerEnterprise.exe" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="CSAutostart" Directory="INSTALLDIR" Guid="F7F1FCCC-9C34-4174-AC59-F18F40E43BB8" Win64="yes">
+        <Condition>AUTOSTART = "1"</Condition>
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="ClipSanitizer Enterprise"
+                       Type="string" Value="&quot;[INSTALLDIR]ClipSanitizerEnterprise.exe&quot; --background" KeyPath="yes" />
+      </Component>
+
+      <Component Id="CSEnterpriseDataFolder" Directory="CSEnterpriseData" Guid="445D94CA-67BA-4AA3-85C5-5287B70DE17F" Win64="yes">
+        <CreateFolder />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\ClipSanitizer\Enterprise" Name="DataDir" Type="string"
+                       Value="[CSEnterpriseData]" KeyPath="yes" />
+      </Component>
+
+      <Component Id="CSEventSource" Directory="INSTALLDIR" Guid="4B972AB8-CF8D-4DE7-B30E-12B95CD4BB6A" Win64="yes">
+        <util:EventSource Log="Application" Name="ClipSanitizer Enterprise"
+                          EventMessageFile="[System64Folder]EventCreate.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Protect the policy folder on install / upgrade / repair (deferred, as SYSTEM). -->
+    <CustomAction Id="CSSetDataAclCmd" Property="CSSetDataAcl"
+                  Value="&quot;[System64Folder]icacls.exe&quot; &quot;[CSEnterpriseData].&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T /C /L /Q" />
+    <CustomAction Id="CSSetDataAcl" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CSSetDataAclCmd" After="CostFinalize">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="CSSetDataAcl" After="CreateFolders">NOT REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

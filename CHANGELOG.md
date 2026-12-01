@@ -4,6 +4,43 @@ All notable changes to Clip Sanitizer are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- **ClipSanitizer Enterprise** edition (`ClipSanitizer-Enterprise-x64.msi`), built from the same code with the `enterprise` Cargo feature:
+  - Ed25519-signed organisation policy (`C:\ProgramData\ClipSanitizer\Enterprise\policy.json`), verified offline against keys in `HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys` (or compiled into an organisation-pinned build)
+  - Mandatory credential rules that cannot be disabled or excluded; organisation Include / Exclude rules (literal, case-insensitive literal, regex, key/value, domain, JSON/XML field) with deterministic precedence and conflict validation
+  - Fail-closed operation: without a valid, unexpired, compatible policy nothing is sanitized or copied
+  - Live policy updates through a file-change notification with atomic activation; rejected updates keep the previous policy; rollback protection (per-user high-water mark, optional machine floor, signed revision epochs for authorised recovery)
+  - Locked settings enforced in the Rust backend; harmless preferences (hotkey, paste-over-selection, notifications) user-configurable only where the policy allows
+  - Status bar with policy name, revision, validation state, operational state and hotkey availability; local audit log and Windows event log events
+  - Per-machine MSI with silent install / upgrade / uninstall, all-users start at sign-in, protected policy folder, event log source; no GitHub updater compiled in
+- `clipsan-policy` admin tool: `keygen`, `validate`, `sign`, `verify` (including `--machine`), `inspect`, `test`, `fingerprint`, `machine-status`
+- Policy JSON Schema, 8 example policies and 11 invalid examples; deployment script for GPO / Intune / SCCM / Vicarius / RMM (`deploy/Deploy-ClipSanitizerEnterprise.ps1`), detection script and installer lifecycle test
+- Administrator documentation in `docs/enterprise/`
+- `--shutdown` command-line switch (graceful exit of a running instance, used by upgrade scripts)
+- Enterprise refuses a policy whose file or folder the signed-in user could modify, replace or rename, or that is a junction / symbolic link (e.g. a folder a standard user created before the install); the deployment script moves such a folder aside and recreates it, and logs to admin-only `C:\Windows\Logs\ClipSanitizer`
+- If sanitizing fails after the hotkey copied the selection, the copied text (plain, HTML or RTF) is removed and the notification says so; files or images copied by the hotkey and the user's own clipboard content are left alone. Enterprise waits up to 2 s for slow sources (RDP, Citrix) before treating the hotkey as "nothing selected"
+- Policies cannot make machine-dependent rules (`Username`, `Hostname`, `CompanyDomain`) or, in standard mode, strict-only rules mandatory (`E_MANDATORY_UNSUPPORTED`); a mandatory rule missing at load time fails the load
+
+### Fixed
+
+- A secret value ending in a non-ASCII character (e.g. `DB_PASSWORD=пароль`) crashed the app (also in 0.2.x)
+- An IBAN-like value with non-Latin digits (e.g. Devanagari `GB४४WEST...`) crashed the app (also in 0.2.x)
+- `Password:` followed by a no-break space (U+00A0, common in text copied from Outlook, Teams, Word or web pages) or another Unicode space was not detected; key/value separators now accept every Unicode space (also in 0.2.x)
+- A long run of spaces in a `KEY=value` line made sanitizing take quadratic time (80 000 spaces: 6 s; a few MB: hours) with the selection left on the clipboard; the value pattern is now linear (also in 0.2.x)
+- A credential match that partly overlapped an earlier match (e.g. `password=Prefix-----BEGIN PRIVATE KEY-----`) was dropped, leaving the prefix unredacted (also in 0.2.x)
+- Custom regex rules whose `value` group lies outside the match could produce overlapping replacements
+- Credential rules can no longer be bypassed by wrapping a secret in angle brackets (`password=<HUNTER2>`)
+
+### Changed
+
+- The repository is a Cargo workspace: the sanitizing engine moved to `crates/clipsan-core` and is shared by both editions; build output is now in `target/` at the repository root
+- Text inside existing placeholders (`<HOST>`, `<HASHED_...>`) is never re-matched, even by custom rules
+- Personal exits with a notice when the Enterprise edition is installed on the same computer (prevents duplicate hotkeys)
+- Release assets add `ClipSanitizer-Personal-Setup.exe` (same file as `ClipSanitizer-Setup.exe`, which stays for existing updaters), the Enterprise MSI and the admin kit
+
 ## [0.2.3] - 2026-11-30
 
 ### Fixed

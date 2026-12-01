@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows_sys::Win32::System::DataExchange::{GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL,
@@ -78,6 +78,20 @@ pub fn send_ctrl(letter: u8) {
 
 pub fn clipboard_seq() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
+}
+
+/// True if the clipboard offers text in any form: plain (CF_UNICODETEXT, or CF_TEXT / CF_OEMTEXT that
+/// Windows converts), HTML or RTF (some apps copy rich text only). Does not open the clipboard.
+pub fn clipboard_has_text() -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+            || ["HTML Format", "Rich Text Format"].iter().any(|f| {
+                let id = RegisterClipboardFormatW(wide(f).as_ptr());
+                id != 0 && IsClipboardFormatAvailable(id) != 0
+            })
+    }
 }
 
 /// True if the clipboard changed (someone copied) within `timeout`. Apps often empty the

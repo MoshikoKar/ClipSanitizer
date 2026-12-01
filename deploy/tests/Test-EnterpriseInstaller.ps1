@@ -1,0 +1,169 @@
+<#
+.SYNOPSIS
+    End-to-end installer test for ClipSanitizer Enterprise. Run ELEVATED on a disposable machine / CI runner.
+
+.DESCRIPTION
+    Exercises the real MSI through Deploy-ClipSanitizerEnterprise.ps1:
+      clean install + trust + policy, ACL of the policy folder, idempotent re-run, tampered / rolled-back policy
+      rejection, atomic policy update, status, upgrade (policy and trust preserved), uninstall (policy kept),
+      full cleanup. Exits non-zero on the first failed assertion.
+#>
+param(
+    [Parameter(Mandatory = $true)][string]$MsiPath,
+    [string]$UpgradeMsiPath,
+    [Parameter(Mandatory = $true)][string]$PolicyTool,
+    [string]$LogDir
+)
+$ErrorActionPreference = "Stop"
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "This test installs a per-machine MSI and must run elevated (Administrator)." -ForegroundColor Red
+    exit 2
+}
+$Deploy = Join-Path $PSScriptRoot "..\Deploy-ClipSanitizerEnterprise.ps1"
+$Repo = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$Work = Join-Path $env:TEMP ("cs-installer-test-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+if (-not $LogDir) { $LogDir = Join-Path $Work "logs" }
+New-Item -ItemType Directory -Force -Path $Work | Out-Null
+$DataDir = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "ClipSanitizer\Enterprise"
+$PolicyFile = Join-Path $DataDir "policy.json"
+$script:Failures = 0
+
+function Assert([bool]$Condition, [string]$Message) {
+    if ($Condition) { Write-Host "PASS  $Message" } else { Write-Host "FAIL  $Message" -ForegroundColor Red; $script:Failures++ }
+}
+
+function Invoke-Deploy([hashtable]$Params) {
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $Deploy)
+    foreach ($k in $Params.Keys) {
+        if ($Params[$k] -is [switch] -or $Params[$k] -is [bool]) { if ($Params[$k]) { $argList += "-$k" } }
+        else { $argList += "-$k"; $argList += [string]$Params[$k] }
+    }
+    $argList += @("-LogDir", $LogDir)
+    # Judge the child by its exit code; PS 5.1 would otherwise turn its stderr into a terminating error.
+    $saved = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { $out = & powershell.exe @argList 2>&1 | ForEach-Object { "$_" } | Out-String; $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $saved }
+    Write-Host ($out.Trim() -replace "(?m)^", "      ")
+    return $code
+}
+
+function New-SignedPolicy([int]$Revision, [string]$Name) {
+    $src = Get-Content -LiteralPath (Join-Path $Repo "policies\examples\default-enterprise.json") -Raw | ConvertFrom-Json
+    $src.revision = $Revision
+    $src.PSObject.Properties.Remove('$schema')
+    $plain = Join-Path $Work "$Name.json"
+    [IO.File]::WriteAllText($plain, ($src | ConvertTo-Json -Depth 10))
+    $signed = Join-Path $Work "$Name.signed.json"
+    & $PolicyTool sign $plain --key $script:PrivateKey --out $signed | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "signing $Name failed" }
+    return $signed
+}
+
+# ---------------------------------------------------------------- keys and policies
+$keyOut = & $PolicyTool keygen --out-dir (Join-Path $Work "keys") --comment "installer test" | Out-String
+$script:PrivateKey = (Get-ChildItem (Join-Path $Work "keys") -Filter "*.private.json").FullName
+$PublicKey = (Get-ChildItem (Join-Path $Work "keys") -Filter "*.public.json").FullName
+$Fingerprint = ([regex]::Match($keyOut, "Fingerprint:\s+([0-9a-f]{64})")).Groups[1].Value
+$KeyId = ([regex]::Match($keyOut, "Key id:\s+([0-9a-f]{16})")).Groups[1].Value
+Assert ($Fingerprint.Length -eq 64 -and $KeyId.Length -eq 16) "keygen produced key $KeyId"
+$Rev1 = New-SignedPolicy 1 "rev1"
+$Rev2 = New-SignedPolicy 2 "rev2"
+$Tampered = Join-Path $Work "tampered.signed.json"
+$env1 = Get-Content -LiteralPath $Rev2 -Raw | ConvertFrom-Json
+$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env1.payload)).Replace('"standard"', '"strict"')
+$env1.payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+$env1.payload | Out-Null
+[IO.File]::WriteAllText($Tampered, ($env1 | ConvertTo-Json))
+
+# ---------------------------------------------------------------- pre-created (untrusted) policy folder
+# A standard user can create C:\ProgramData\ClipSanitizer before IT installs Enterprise and stay its owner,
+# or make ...\Enterprise a junction. Simulate both: owner = Users, Enterprise = junction to a decoy folder.
+$Root = Split-Path -Parent $DataDir
+if (Test-Path -LiteralPath $Root) { & cmd.exe /d /c rmdir /s /q "$Root" }
+New-Item -ItemType Directory -Force -Path $Root | Out-Null
+$Decoy = Join-Path $Work "decoy"
+New-Item -ItemType Directory -Force -Path $Decoy | Out-Null
+Set-Content -LiteralPath (Join-Path $Decoy "keep.txt") -Value "decoy"
+$decoySddl = (Get-Acl -LiteralPath $Decoy).Sddl
+& cmd.exe /d /c mklink /J "$DataDir" "$Decoy" | Out-Null
+& icacls.exe $Root /setowner "*S-1-5-32-545" /L /Q | Out-Null
+$setupOwner = (Get-Acl -LiteralPath $Root).GetOwner([Security.Principal.SecurityIdentifier]).Value
+Assert ($setupOwner -eq "S-1-5-32-545" -and ((Get-Item -LiteralPath $DataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "setup: user-owned folder with a junction pre-created"
+
+# ---------------------------------------------------------------- clean install
+$code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath; PublicKeyFile = $PublicKey; ExpectedFingerprint = $Fingerprint;
+                         PolicyFile = $Rev1; SetRevisionFloor = $true }
+Assert ($code -eq 0) "clean silent install exits 0 (got $code)"
+Assert ((Get-Acl -LiteralPath $Root).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-32-544") "pre-created folder replaced: now owned by Administrators"
+Assert (-not ((Get-Item -LiteralPath $DataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "policy folder is a real folder, not the junction"
+Assert ((Test-Path -LiteralPath (Join-Path $Decoy "keep.txt")) -and (Get-Acl -LiteralPath $Decoy).Sddl -eq $decoySddl -and -not (Test-Path (Join-Path $Decoy "policy.json"))) "junction target untouched (no ACL rewrite, no files written, nothing deleted)"
+$aside = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Root) -Directory -Filter "ClipSanitizer.untrusted-*")
+Assert ($aside.Count -ge 1) "untrusted folder moved aside, not adopted"
+$rootAcl = Get-Acl -LiteralPath $Root
+Assert ($rootAcl.AreAccessRulesProtected) "parent folder does not inherit ProgramData's create rights for Users"
+$aside | ForEach-Object { & cmd.exe /d /c rmdir /s /q "$($_.FullName)" }  # rmdir removes the junction, not its target
+$inst = Get-ItemProperty "HKLM:\SOFTWARE\ClipSanitizer\Enterprise"
+Assert (Test-Path (Join-Path $inst.InstallDir "ClipSanitizerEnterprise.exe")) "main exe installed per-machine at $($inst.InstallDir)"
+Assert (Test-Path (Join-Path $inst.InstallDir "clipsan-policy.exe")) "policy tool installed"
+Assert ($inst.InstallDir -like "*Program Files*") "installed under Program Files"
+Assert ([bool](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "ClipSanitizer Enterprise" -ErrorAction SilentlyContinue)) "all-users autostart registered"
+Assert (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\ClipSanitizer Enterprise") "event log source registered"
+Assert ((Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys").$KeyId -ne $null) "trusted key provisioned"
+Assert (Test-Path $PolicyFile) "policy deployed"
+
+$acl = Get-Acl -LiteralPath $DataDir
+Assert ($acl.AreAccessRulesProtected) "policy folder does not inherit ProgramData permissions"
+$usersWrite = $acl.Access | Where-Object {
+    $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -in @("S-1-5-32-545", "S-1-1-0", "S-1-5-11") -and
+    ($_.FileSystemRights -band ([Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Modify)) -ne 0
+}
+Assert (-not $usersWrite) "Users / Everyone / Authenticated Users cannot write the policy folder"
+
+# ---------------------------------------------------------------- idempotency, rejection, update
+$code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath; PolicyFile = $Rev1 }
+Assert ($code -eq 0) "re-running Install is a no-op (exit $code)"
+$before = (Get-FileHash $PolicyFile).Hash
+$code = Invoke-Deploy @{ Action = "SetPolicy"; PolicyFile = $Tampered }
+Assert ($code -eq 30) "tampered policy rejected with exit 30 (got $code)"
+Assert ((Get-FileHash $PolicyFile).Hash -eq $before) "active policy untouched after rejection"
+$code = Invoke-Deploy @{ Action = "SetPolicy"; PolicyFile = $Rev2; SetRevisionFloor = $true }
+Assert ($code -eq 0) "revision 2 activated (exit $code)"
+$code = Invoke-Deploy @{ Action = "SetPolicy"; PolicyFile = $Rev1 }
+Assert ($code -eq 30) "rollback to revision 1 refused by the machine floor (exit $code)"
+$code = Invoke-Deploy @{ Action = "SetTrust"; PublicKeyFile = $PublicKey; ExpectedFingerprint = ("0" * 64) }
+Assert ($code -eq 20) "trust provisioning with a wrong fingerprint refused (exit $code)"
+$code = Invoke-Deploy @{ Action = "Status" }
+Assert ($code -eq 0) "Status reports installed + valid policy (exit $code)"
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\Detect-ClipSanitizerEnterprise.ps1") | Out-Host
+Assert ($LASTEXITCODE -eq 0) "detection script detects the install"
+
+# ---------------------------------------------------------------- upgrade
+if ($UpgradeMsiPath) {
+    $policyHash = (Get-FileHash $PolicyFile).Hash
+    $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $UpgradeMsiPath; RestartRunning = $true }
+    Assert ($code -eq 0 -or $code -eq 3010) "silent upgrade succeeds (exit $code)"
+    $wi = New-Object -ComObject WindowsInstaller.Installer
+    $codes = @($wi.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $wi, @("{3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A}")))
+    Assert ($codes.Count -eq 1) "exactly one Enterprise product registered after upgrade (major upgrade, not side-by-side)"
+    Assert ((Get-FileHash $PolicyFile).Hash -eq $policyHash) "policy preserved across upgrade"
+    Assert ((Get-ItemProperty "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise\TrustedKeys").$KeyId -ne $null) "trust key preserved across upgrade"
+    $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath }
+    Assert ($code -eq 12) "downgrade refused (exit $code)"
+}
+
+# ---------------------------------------------------------------- uninstall
+$code = Invoke-Deploy @{ Action = "Uninstall" }
+Assert ($code -eq 0 -or $code -eq 3010) "silent uninstall (exit $code)"
+Assert (-not (Test-Path "HKLM:\SOFTWARE\ClipSanitizer\Enterprise")) "machine registration removed"
+Assert (-not (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "ClipSanitizer Enterprise" -ErrorAction SilentlyContinue)) "autostart removed"
+Assert (Test-Path $PolicyFile) "policy kept by a plain uninstall (reinstall keeps working)"
+$code = Invoke-Deploy @{ Action = "Uninstall"; RemovePolicy = $true; RemoveTrust = $true }
+Assert ($code -eq 0) "cleanup uninstall (exit $code)"
+Assert (-not (Test-Path $DataDir)) "policy folder removed"
+Assert (-not (Test-Path "HKLM:\SOFTWARE\Policies\ClipSanitizer\Enterprise")) "trust keys removed"
+
+Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
+if ($script:Failures) { Write-Host "$($script:Failures) assertion(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host "All installer assertions passed"
+exit 0

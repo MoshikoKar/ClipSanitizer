@@ -1,0 +1,27 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-api-tokens",
+  "name": "Contoso internal API token format",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "created": "2026-11-30T00:00:00Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": { "mode": "standard" },
+  "mandatory_rules": ["contoso-api-token"],
+  "include_rules": [
+    {
+      "id": "contoso-api-token",
+      "name": "Contoso API token",
+      "description": "Internal platform tokens: ctso_live_ / ctso_test_ followed by 32 letters or digits. Mandatory, so no exclusion can preserve them.",
+      "type": "regex",
+      "expression": "\\bctso_(?:live|test)_[A-Za-z0-9]{32}\\b",
+      "hash": true,
+      "priority": 120,
+      "examples": [
+        { "input": "curl -H 'X-Trace: 1' --data 'ctso_live_Q2xpcFNhbml0aXplckV4YW1wbGUwMDAx' https://api", "expected": "curl -H 'X-Trace: 1' --data '<HASHED_CONTOSO_API_TOKEN>' https://api" },
+        { "input": "prefix ctso_live_ alone is documentation", "expected": "prefix ctso_live_ alone is documentation" }
+      ]
+    }
+  ]
+}

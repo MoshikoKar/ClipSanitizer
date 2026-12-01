@@ -20,6 +20,19 @@ current selection (or falls back to clipboard text), runs it through a local
 sanitizing engine, and puts the cleaned text back on the clipboard. A small
 notification reports what was replaced. Nothing is logged or sent anywhere.
 
+## Editions
+
+| | Personal | Enterprise |
+|---|---|---|
+| For | individuals | organisations (IT-managed) |
+| Download | `ClipSanitizer-Setup.exe` / `ClipSanitizer-portable.zip` | `ClipSanitizer-Enterprise-x64.msi` + `ClipSanitizer-Enterprise-AdminKit.zip` |
+| Rules | built-ins + your own patterns file | built-ins + a digitally signed organisation policy |
+| Settings | yours | locked by policy (harmless preferences optional) |
+| Updates | in-app from GitHub Releases | deployed by IT (GPO, Intune, SCCM, RMM) |
+
+Both editions use the same sanitizing engine. Everything below describes the Personal edition.
+Administrators should read the [Enterprise guide](docs/enterprise/README.md).
+
 ## Installation
 
 ### Requirements
@@ -35,16 +48,16 @@ the executable.
 
 ```powershell
 git clone https://github.com/MoshikoKar/ClipSanitizer.git
-cd ClipSanitizer\src-tauri
-cargo test
-cargo build --release
+cd ClipSanitizer
+cargo test --workspace                                   # engine, policy tool, Personal app
+cargo test -p clip-sanitizer --features enterprise       # Enterprise app
+cargo build --release -p clip-sanitizer
 ```
 
-The release binary is `src-tauri\target\release\clip-sanitizer.exe` (single portable
-exe).
+The release binary is `target\release\clip-sanitizer.exe` (single portable exe).
 
-Optional NSIS installer: install Tauri CLI (`cargo install tauri-cli --version "^2"`),
-then run `cargo tauri build` in `src-tauri`.
+Installers: install Tauri CLI (`cargo install tauri-cli --version "^2"`), then run
+`.\build.ps1` (both editions) or `.\build.ps1 -Edition Personal`.
 
 ## Usage
 
@@ -127,23 +140,35 @@ cargo run
 
 ## Tech Stack
 
-- Rust 2021
+- Rust 2021 (Cargo workspace)
 - Tauri 2 (tray, global shortcut, autostart, single-instance)
-- fancy-regex, arboard, windows-sys
+- fancy-regex, arboard, windows-sys, ed25519-dalek (Enterprise policy signatures)
 - Plain HTML / CSS / JS UI (`ui/`)
 
 ## Project layout
 
 ```text
-ui/                    window + notification (HTML/CSS/JS, no build step)
-src-tauri/
-  src/engine.rs        sanitizing engine + tests (port of log_sanitizer.py)
-  src/update.rs        GitHub Releases check / verify / install
-  src/win.rs           Win32 helpers (keys, clipboard, notification)
-  src/main.rs          tray, hotkey flow, settings, UI commands
-  tauri.conf.json      windows and bundle settings
-  icons/               app / tray icons
-build.ps1              packages Setup, portable zip, and SHA256SUMS.txt
+crates/clipsan-core/     shared library used by both editions
+  src/engine.rs          sanitizing engine + regression tests (port of log_sanitizer.py)
+  src/policy.rs          Enterprise policy schema, validation, precedence, rollback checks
+  src/signing.rs         Ed25519 signed-policy envelope and key files
+  src/trust.rs           machine trust store (HKLM) and policy location
+  tests/enterprise.rs    policy lifecycle / signature / precedence tests
+  testdata/              synthetic production .env fixture
+crates/clipsan-policy/   admin CLI: keygen, validate, sign, verify, inspect, test
+src-tauri/               the app (Personal by default, `--features enterprise` for Enterprise)
+  src/main.rs            tray, hotkey flow, settings, UI commands (edition-aware)
+  src/managed.rs         Enterprise: policy lifecycle, managed settings, change watcher
+  src/audit.rs           Enterprise: local audit log + Windows event log
+  src/update.rs          Personal: GitHub Releases check / verify / install
+  src/win.rs             Win32 helpers (keys, clipboard, notification)
+  tauri.conf.json        Personal bundle settings
+  tauri.enterprise.conf.json, wix/enterprise.wxs   Enterprise MSI settings
+ui/                      window + notification (HTML/CSS/JS, no build step, shared by both editions)
+policies/                Enterprise JSON Schema, example and invalid policies
+deploy/                  Enterprise deployment / detection scripts and installer test
+docs/enterprise/         administrator documentation
+build.ps1                builds all release assets into dist/
 ```
 
 ## License

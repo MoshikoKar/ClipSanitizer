@@ -1,12 +1,22 @@
 // Release builds are GUI-only (no console window).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod engine;
+//! ClipSanitizer tray app. One code base, two editions selected at compile time, both using the
+//! sanitizing engine from `clipsan-core`:
+//!
+//! - Personal (default): user-managed settings, custom pattern files, GitHub Releases updater.
+//! - Enterprise (`--features enterprise`): signed organisation policy, locked settings, no updater.
+
+#[cfg(feature = "enterprise")]
+mod audit;
+#[cfg(feature = "enterprise")]
+mod managed;
+#[cfg(not(feature = "enterprise"))]
 mod update;
+mod flow;
 mod win;
 
-use engine::{Engine, PatternInfo, SanitizeResult};
-use update::{UpdateChannel, auto_check_delay, current_version, run_auto_check, run_manual_check};
+use clipsan_core::engine::{Engine, PatternInfo, SanitizeResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,10 +25,22 @@ use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+#[cfg(not(feature = "enterprise"))]
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+#[cfg(not(feature = "enterprise"))]
+use update::{auto_check_delay, current_version, run_auto_check, run_manual_check, UpdateChannel};
 
 const TOAST_MS: u64 = 2800;
+
+#[cfg(feature = "enterprise")]
+const EDITION: &str = "enterprise";
+#[cfg(not(feature = "enterprise"))]
+const EDITION: &str = "personal";
+#[cfg(feature = "enterprise")]
+const APP_TITLE: &str = "ClipSanitizer Enterprise";
+#[cfg(not(feature = "enterprise"))]
+const APP_TITLE: &str = "Clip Sanitizer";
 
 // ----------------------------------------------------------------------------- settings
 
@@ -60,17 +82,24 @@ impl Default for Settings {
 }
 
 struct AppState {
-    engine: Mutex<Engine>,
+    /// `None` = sanitizing disabled (Enterprise without a valid policy). Personal always has an engine.
+    engine: Mutex<Option<Engine>>,
     settings: Mutex<Settings>,
     load_message: Mutex<String>,
     toast_gen: AtomicU64,
     busy: AtomicBool,
     paused: AtomicBool,
+    hotkey_ok: AtomicBool,
+    #[cfg(feature = "enterprise")]
+    managed: Mutex<managed::Managed>,
 }
 
 struct TrayItems {
-    pause: CheckMenuItem<Wry>,
+    pause: Option<CheckMenuItem<Wry>>,
+    #[cfg(not(feature = "enterprise"))]
     autostart: CheckMenuItem<Wry>,
+    #[cfg(feature = "enterprise")]
+    policy_info: MenuItem<Wry>,
 }
 
 fn config_dir(app: &AppHandle) -> PathBuf {
@@ -79,10 +108,12 @@ fn config_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
+#[cfg(not(feature = "enterprise"))]
 fn settings_path(app: &AppHandle) -> PathBuf {
     config_dir(app).join("settings.json")
 }
 
+#[cfg(not(feature = "enterprise"))]
 fn patterns_path(app: &AppHandle, s: &Settings) -> PathBuf {
     if s.patterns_file.trim().is_empty() {
         config_dir(app).join("patterns.json")
@@ -91,16 +122,19 @@ fn patterns_path(app: &AppHandle, s: &Settings) -> PathBuf {
     }
 }
 
+#[cfg(not(feature = "enterprise"))]
 fn load_settings(app: &AppHandle) -> Settings {
     std::fs::read_to_string(settings_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+#[cfg(not(feature = "enterprise"))]
 fn save_settings_file(app: &AppHandle, s: &Settings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     std::fs::write(settings_path(app), json).map_err(|e| format!("Could not save settings: {e}"))
 }
 
-/// Built-ins + the patterns file + the UI's disabled list.
+/// Built-ins + the patterns file + the UI's disabled list (Personal edition).
+#[cfg(not(feature = "enterprise"))]
 fn build_engine(app: &AppHandle, s: &Settings) -> (Engine, String) {
     let mut engine = Engine::default();
     engine.set_strict(s.mode == "strict");
@@ -171,6 +205,27 @@ fn fresh_salt() -> [u8; 32] {
     salt
 }
 
+/// The single sanitize path used by the hotkey, the tray and the window. Enterprise: refuses without a
+/// valid unexpired policy, over the size limit, or when a rule could not finish (fail closed).
+fn sanitize_checked(app: &AppHandle, text: &str) -> Result<SanitizeResult, String> {
+    #[cfg(feature = "enterprise")]
+    managed::check_can_sanitize(app, text.len())?;
+    let state = app.state::<AppState>();
+    let result = {
+        let guard = state.engine.lock().unwrap();
+        let engine = guard.as_ref().ok_or("Sanitizing is disabled: no valid organization policy")?;
+        engine.sanitize(text, &fresh_salt())
+    };
+    #[cfg(feature = "enterprise")]
+    {
+        if result.incomplete {
+            return Err("A detection rule could not finish on this text, so it was not copied. Split the text and try again.".into());
+        }
+        managed::remember_output(app, &result.text);
+    }
+    Ok(result)
+}
+
 // ----------------------------------------------------------------------------- toast
 
 #[derive(Serialize, Clone)]
@@ -211,37 +266,14 @@ fn summary(result: &SanitizeResult) -> String {
 // ----------------------------------------------------------------------------- hotkey flow
 
 /// Copy the current selection (Ctrl+C in the active app), sanitize it and put the result on the
-/// clipboard. If nothing gets copied, the existing clipboard text is sanitized instead.
+/// clipboard. If nothing gets copied, the existing clipboard text is sanitized instead (Enterprise:
+/// only when the policy allows that fallback).
 fn sanitize_flow(app: &AppHandle, copy_selection: bool) {
     let state = app.state::<AppState>();
     if state.busy.swap(true, Ordering::SeqCst) {
         return;
     }
-    let outcome = (|| -> Result<(SanitizeResult, bool), String> {
-        let mut from_selection = false;
-        if copy_selection {
-            let vk = hotkey_vk(&state);
-            debug_log(app, &format!("hotkey: held at start {:?}", win::held_keys(Some(vk))));
-            win::wait_keys_released(Some(vk), Duration::from_millis(1500));
-            let before = win::clipboard_seq();
-            win::send_ctrl(b'C');
-            from_selection = win::wait_clipboard_change(before, Duration::from_millis(700));
-            debug_log(app, &format!("hotkey: keys released, ctrl+c sent, clipboard changed={from_selection}"));
-            std::thread::sleep(Duration::from_millis(30)); // let the source app finish writing
-        }
-        let text = read_clipboard_text()?;
-        if text.trim().is_empty() {
-            return Err("Nothing to sanitize - select some text first".into());
-        }
-        let result = state.engine.lock().unwrap().sanitize(&text, &fresh_salt());
-        write_clipboard_text(&result.text)?;
-        if copy_selection && from_selection && state.settings.lock().unwrap().paste_after {
-            std::thread::sleep(Duration::from_millis(30));
-            win::send_ctrl(b'V');
-            debug_log(app, "hotkey: ctrl+v sent");
-        }
-        Ok((result, from_selection))
-    })();
+    let outcome = sanitize_flow_inner(app, &state, copy_selection);
     state.busy.store(false, Ordering::SeqCst);
 
     match outcome {
@@ -258,8 +290,73 @@ fn sanitize_flow(app: &AppHandle, copy_selection: bool) {
             toast(app, if result.total > 0 { "ok" } else { "info" }, title, body);
             let _ = app.emit_to("main", "sanitized", &result);
         }
-        Err(e) => toast(app, "error", "Clip Sanitizer", e),
+        Err(e) => toast(app, "error", APP_TITLE, e),
     }
+}
+
+/// Returns the result and whether the text came from the selection (vs the existing clipboard).
+fn sanitize_flow_inner(app: &AppHandle, state: &State<AppState>, copy_selection: bool)
+    -> Result<(SanitizeResult, bool), String> {
+    // Enterprise waits longer for the source app (RDP, Citrix, large Excel ranges): a copy that lands after
+    // the wait would be treated as "nothing selected" and could stay on the clipboard unsanitized.
+    const COPY_WAIT_MS: u64 = if cfg!(feature = "enterprise") { 2000 } else { 700 };
+    struct SystemClipboard<'a> {
+        app: &'a AppHandle,
+        vk: u16,
+    }
+    impl flow::ClipboardIo for SystemClipboard<'_> {
+        fn copy_selection(&mut self) -> bool {
+            debug_log(self.app, &format!("hotkey: held at start {:?}", win::held_keys(Some(self.vk))));
+            win::wait_keys_released(Some(self.vk), Duration::from_millis(1500));
+            let before = win::clipboard_seq();
+            win::send_ctrl(b'C');
+            let changed = win::wait_clipboard_change(before, Duration::from_millis(COPY_WAIT_MS));
+            debug_log(self.app, &format!("hotkey: keys released, ctrl+c sent, clipboard changed={changed}"));
+            std::thread::sleep(Duration::from_millis(30)); // let the source app finish writing
+            changed
+        }
+        fn read_text(&mut self) -> Result<String, String> {
+            read_clipboard_text()
+        }
+        fn write_text(&mut self, text: &str) -> Result<(), String> {
+            write_clipboard_text(text)
+        }
+        fn has_text(&mut self) -> bool {
+            win::clipboard_has_text()
+        }
+        fn clear(&mut self) -> bool {
+            (0..8).any(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(25)); // another app may hold the clipboard open
+                }
+                arboard::Clipboard::new().and_then(|mut c| c.clear()).is_ok()
+            })
+        }
+    }
+
+    // Enterprise: the policy is checked BEFORE copying (see flow.rs for the fail-closed rules).
+    let enterprise = cfg!(feature = "enterprise");
+    let precheck = || -> Result<(), String> {
+        #[cfg(feature = "enterprise")]
+        managed::check_can_sanitize(app, 0)?;
+        Ok(())
+    };
+    let fallback_allowed = || -> bool {
+        #[cfg(feature = "enterprise")]
+        return managed::clipboard_fallback_allowed(app);
+        #[cfg(not(feature = "enterprise"))]
+        true
+    };
+    let sanitize = |text: &str| sanitize_checked(app, text);
+    let rules = flow::Rules { precheck: &precheck, fallback_allowed: &fallback_allowed, sanitize: &sanitize, clear_on_failure: enterprise };
+    let mut io = SystemClipboard { app, vk: if copy_selection { hotkey_vk(state) } else { 0 } };
+    let (result, from_selection) = flow::run(&mut io, &rules, copy_selection)?;
+    if copy_selection && from_selection && state.settings.lock().unwrap().paste_after {
+        std::thread::sleep(Duration::from_millis(30));
+        win::send_ctrl(b'V');
+        debug_log(app, "hotkey: ctrl+v sent");
+    }
+    Ok((result, from_selection))
 }
 
 /// Virtual-key code of the hotkey's main key (so we can wait for it to be released).
@@ -293,32 +390,45 @@ fn show_main(app: &AppHandle) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let hotkey = app.state::<AppState>().settings.lock().unwrap().hotkey.clone();
-    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
-    let pause = CheckMenuItem::with_id(app, "pause", "Pause hotkey", true, false, None::<&str>)?;
-    let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, autostart_on, None::<&str>)?;
-    let menu = Menu::with_items(app, &[
-        &MenuItem::with_id(app, "open", "Open Clip Sanitizer", true, None::<&str>)?,
-        &MenuItem::with_id(app, "clipboard", "Sanitize clipboard now", true, None::<&str>)?,
-        &PredefinedMenuItem::separator(app)?,
-        &pause,
-        &autostart,
-        &MenuItem::with_id(app, "patterns", "Edit patterns file…", true, None::<&str>)?,
-        &MenuItem::with_id(app, "reload", "Reload patterns", true, None::<&str>)?,
-        &MenuItem::with_id(
-            app,
-            "check_updates",
-            format!("Check for updates (v{})", current_version().display()),
-            true,
-            None::<&str>,
-        )?,
-        &PredefinedMenuItem::separator(app)?,
-        &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
-    ])?;
-    app.manage(TrayItems { pause, autostart });
+    let open = MenuItem::with_id(app, "open", format!("Open {APP_TITLE}"), true, None::<&str>)?;
+    let clipboard = MenuItem::with_id(app, "clipboard", "Sanitize clipboard now", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+
+    #[cfg(not(feature = "enterprise"))]
+    let (menu, items) = {
+        let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+        let pause = CheckMenuItem::with_id(app, "pause", "Pause hotkey", true, false, None::<&str>)?;
+        let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, autostart_on, None::<&str>)?;
+        let patterns = MenuItem::with_id(app, "patterns", "Edit patterns file…", true, None::<&str>)?;
+        let reload = MenuItem::with_id(app, "reload", "Reload patterns", true, None::<&str>)?;
+        let updates = MenuItem::with_id(app, "check_updates", format!("Check for updates (v{})", current_version().display()), true,
+                                        None::<&str>)?;
+        let menu = Menu::with_items(app, &[&open, &clipboard, &sep1, &pause, &autostart, &patterns, &reload, &updates, &sep2, &quit])?;
+        (menu, TrayItems { pause: Some(pause), autostart })
+    };
+
+    #[cfg(feature = "enterprise")]
+    let (menu, items) = {
+        let info = MenuItem::with_id(app, "policy_info", policy_label(app), false, None::<&str>)?;
+        let reload = MenuItem::with_id(app, "reload", "Reload organization policy", true, None::<&str>)?;
+        let version = MenuItem::with_id(app, "version", format!("Version {} · managed by your organization", env!("CARGO_PKG_VERSION")),
+                                        false, None::<&str>)?;
+        if managed::pause_allowed(app) {
+            let pause = CheckMenuItem::with_id(app, "pause", "Pause hotkey", true, false, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &clipboard, &sep1, &pause, &reload, &info, &version, &sep2, &quit])?;
+            (menu, TrayItems { pause: Some(pause), policy_info: info })
+        } else {
+            let menu = Menu::with_items(app, &[&open, &clipboard, &sep1, &reload, &info, &version, &sep2, &quit])?;
+            (menu, TrayItems { pause: None, policy_info: info })
+        }
+    };
+    app.manage(items);
 
     TrayIconBuilder::with_id("tray")
         .icon(app.default_window_icon().cloned().expect("app icon"))
-        .tooltip(format!("Clip Sanitizer - select text and press {hotkey}"))
+        .tooltip(format!("{APP_TITLE} - select text and press {hotkey}"))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -329,24 +439,31 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "pause" => {
                 let items = app.state::<TrayItems>();
-                let paused = items.pause.is_checked().unwrap_or(false);
+                let paused = items.pause.as_ref().and_then(|p| p.is_checked().ok()).unwrap_or(false);
+                #[cfg(feature = "enterprise")]
+                let paused = paused && managed::pause_allowed(app);
                 app.state::<AppState>().paused.store(paused, Ordering::SeqCst);
                 let _ = app.emit_to("main", "state-changed", ());
             }
+            #[cfg(not(feature = "enterprise"))]
             "autostart" => {
                 let on = app.state::<TrayItems>().autostart.is_checked().unwrap_or(false);
                 let _ = if on { app.autolaunch().enable() } else { app.autolaunch().disable() };
                 let _ = app.emit_to("main", "state-changed", ());
             }
+            #[cfg(not(feature = "enterprise"))]
             "patterns" => {
                 let _ = open_patterns_file(app.clone(), app.state::<AppState>());
             }
             "reload" => {
                 if let Ok(view) = reload_patterns(app.clone(), app.state::<AppState>()) {
-                    toast(app, "info", "Patterns reloaded", view.load_message);
+                    if EDITION == "personal" {
+                        toast(app, "info", "Patterns reloaded", view.load_message);
+                    }
                     let _ = app.emit_to("main", "state-changed", ());
                 }
             }
+            #[cfg(not(feature = "enterprise"))]
             "check_updates" => {
                 let app = app.clone();
                 std::thread::spawn(move || run_update_check(&app, true));
@@ -363,11 +480,38 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "enterprise")]
+fn policy_label(app: &AppHandle) -> String {
+    let v = managed::view(app);
+    if v.operational { format!("Policy: {} (rev {})", v.policy_name, v.revision) } else { "Policy: NOT VALID - sanitizing disabled".into() }
+}
+
+/// Enterprise: refresh the tray's policy line and tooltip after a (re)load.
+#[cfg(feature = "enterprise")]
+fn refresh_tray(app: &AppHandle) {
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.policy_info.set_text(policy_label(app));
+        if let Some(p) = &items.pause {
+            // A newly activated policy may have reset the pause (allow_pause: false).
+            let _ = p.set_checked(app.state::<AppState>().paused.load(Ordering::SeqCst));
+            let _ = p.set_enabled(managed::pause_allowed(app));
+        }
+    }
+    if let Some(tray) = app.tray_by_id("tray") {
+        let v = managed::view(app);
+        let hk = app.state::<AppState>().settings.lock().unwrap().hotkey.clone();
+        let tip = if v.operational { format!("{APP_TITLE} - select text and press {hk}") } else { format!("{APP_TITLE} - sanitizing disabled (policy)") };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
 // ----------------------------------------------------------------------------- commands (UI)
 
 #[derive(Serialize)]
 struct StateView {
+    edition: &'static str,
     hotkey: String,
+    hotkey_registered: bool,
     paste_after: bool,
     show_toast: bool,
     patterns_file: String,
@@ -380,25 +524,45 @@ struct StateView {
     load_message: String,
     /// Version embedded in the running executable (from Cargo.toml via the Tauri package info).
     version: String,
+    /// Source commit the executable was built from.
+    build_id: &'static str,
     patterns: Vec<PatternInfo>,
+    #[cfg(feature = "enterprise")]
+    managed: managed::ManagedView,
 }
 
 fn view(app: &AppHandle, state: &State<AppState>) -> StateView {
     let s = state.settings.lock().unwrap().clone();
+    #[cfg(not(feature = "enterprise"))]
+    let (patterns_path, autostart) = (patterns_path(app, &s).display().to_string(), app.autolaunch().is_enabled().unwrap_or(false));
+    #[cfg(feature = "enterprise")]
+    let (patterns_path, autostart) = (String::new(), clipsan_core::trust::machine_autostart_registered());
+    // Separate statement: a guard taken inside the struct literal would live until the end of it and be
+    // held while managed::view() locks the managed state (lock order is always managed -> engine).
+    #[allow(unused_mut)]
+    let mut patterns = state.engine.lock().unwrap().as_ref().map(Engine::patterns).unwrap_or_default();
+    // Enterprise: rule expressions (which may name internal projects or hosts) are not sent to the UI.
+    #[cfg(feature = "enterprise")]
+    patterns.iter_mut().for_each(|p| p.regex.clear());
     StateView {
-        patterns_path: patterns_path(app, &s).display().to_string(),
+        edition: EDITION,
+        patterns_path,
         hotkey: s.hotkey,
+        hotkey_registered: state.hotkey_ok.load(Ordering::SeqCst),
         paste_after: s.paste_after,
         show_toast: s.show_toast,
         patterns_file: s.patterns_file,
-        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        autostart,
         paused: state.paused.load(Ordering::SeqCst),
         check_updates: s.check_updates,
         update_channel: s.update_channel,
         mode: s.mode,
         load_message: state.load_message.lock().unwrap().clone(),
         version: app.package_info().version.to_string(),
-        patterns: state.engine.lock().unwrap().patterns(),
+        build_id: env!("CLIPSAN_BUILD_ID"),
+        patterns,
+        #[cfg(feature = "enterprise")]
+        managed: managed::view(app),
     }
 }
 
@@ -408,12 +572,15 @@ fn get_state(app: AppHandle, state: State<AppState>) -> StateView {
 }
 
 #[tauri::command]
-fn sanitize_text(text: String, state: State<AppState>) -> SanitizeResult {
-    state.engine.lock().unwrap().sanitize(&text, &fresh_salt())
+fn sanitize_text(text: String, app: AppHandle) -> Result<SanitizeResult, String> {
+    sanitize_checked(&app, &text)
 }
 
 #[tauri::command]
-fn copy_text(text: String) -> Result<(), String> {
+fn copy_text(text: String, app: AppHandle) -> Result<(), String> {
+    #[cfg(feature = "enterprise")]
+    managed::check_copy(&app, &text)?;
+    let _ = &app;
     write_clipboard_text(&text)
 }
 
@@ -424,16 +591,26 @@ fn paste_text() -> Result<String, String> {
 
 #[tauri::command]
 fn set_pattern_enabled(name: String, enabled: bool, app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    state.engine.lock().unwrap().set_enabled(&name, enabled);
-    let mut s = state.settings.lock().unwrap();
-    s.disabled.retain(|n| n != &name);
-    if !enabled {
-        s.disabled.push(name);
+    #[cfg(feature = "enterprise")]
+    {
+        let _ = (&state, enabled);
+        Err(managed::deny(&app, &format!("Pattern '{name}'")))
     }
-    save_settings_file(&app, &s)
+    #[cfg(not(feature = "enterprise"))]
+    {
+        if let Some(e) = state.engine.lock().unwrap().as_mut() {
+            e.set_enabled(&name, enabled);
+        }
+        let mut s = state.settings.lock().unwrap();
+        s.disabled.retain(|n| n != &name);
+        if !enabled {
+            s.disabled.push(name);
+        }
+        save_settings_file(&app, &s)
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct SettingsInput {
     hotkey: String,
     paste_after: bool,
@@ -441,58 +618,68 @@ struct SettingsInput {
     patterns_file: String,
     autostart: bool,
     check_updates: bool,
+    /// Personal only. Enterprise ignores it: updates are deployed by IT and `check_updates` is refused.
+    #[cfg_attr(feature = "enterprise", allow(dead_code))]
     update_channel: String,
     mode: String,
 }
 
 #[tauri::command]
 fn save_settings(input: SettingsInput, app: AppHandle, state: State<AppState>) -> Result<StateView, String> {
-    let old = state.settings.lock().unwrap().clone();
-    if input.hotkey != old.hotkey {
-        if let Err(e) = register_hotkey(&app, &input.hotkey) {
-            let _ = register_hotkey(&app, &old.hotkey);
-            return Err(e);
+    #[cfg(feature = "enterprise")]
+    {
+        let _ = &state;
+        managed::save_settings(&app, input)
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let old = state.settings.lock().unwrap().clone();
+        if input.hotkey != old.hotkey {
+            if let Err(e) = register_hotkey(&app, &input.hotkey) {
+                let _ = register_hotkey(&app, &old.hotkey);
+                return Err(e);
+            }
+            state.hotkey_ok.store(true, Ordering::SeqCst);
         }
+        let mut new = old.clone();
+        new.hotkey = input.hotkey;
+        new.paste_after = input.paste_after;
+        new.show_toast = input.show_toast;
+        new.patterns_file = input.patterns_file.trim().to_string();
+        new.check_updates = input.check_updates;
+        new.update_channel = match input.update_channel.trim().to_ascii_lowercase().as_str() {
+            "beta" => "beta".into(),
+            _ => "stable".into(),
+        };
+        new.mode = if input.mode.trim().eq_ignore_ascii_case("strict") { "strict".into() } else { "standard".into() };
+        save_settings_file(&app, &new)?;
+        if let Some(e) = state.engine.lock().unwrap().as_mut() {
+            e.set_strict(new.mode == "strict");
+        }
+        let reload = new.patterns_file != old.patterns_file;
+        *state.settings.lock().unwrap() = new.clone();
+        if reload {
+            let (engine, msg) = build_engine(&app, &new);
+            *state.engine.lock().unwrap() = Some(engine);
+            *state.load_message.lock().unwrap() = msg;
+        }
+        let _ = if input.autostart { app.autolaunch().enable() } else { app.autolaunch().disable() };
+        if let Some(items) = app.try_state::<TrayItems>() {
+            let _ = items.autostart.set_checked(input.autostart);
+        }
+        if let Some(tray) = app.tray_by_id("tray") {
+            let _ = tray.set_tooltip(Some(format!("{APP_TITLE} - select text and press {}", new.hotkey)));
+        }
+        Ok(view(&app, &state))
     }
-    let mut new = old.clone();
-    new.hotkey = input.hotkey;
-    new.paste_after = input.paste_after;
-    new.show_toast = input.show_toast;
-    new.patterns_file = input.patterns_file.trim().to_string();
-    new.check_updates = input.check_updates;
-    new.update_channel = match input.update_channel.trim().to_ascii_lowercase().as_str() {
-        "beta" => "beta".into(),
-        _ => "stable".into(),
-    };
-    new.mode = if input.mode.trim().eq_ignore_ascii_case("strict") { "strict".into() } else { "standard".into() };
-    save_settings_file(&app, &new)?;
-    state.engine.lock().unwrap().set_strict(new.mode == "strict");
-    let reload = new.patterns_file != old.patterns_file;
-    *state.settings.lock().unwrap() = new.clone();
-    if reload {
-        let (engine, msg) = build_engine(&app, &new);
-        *state.engine.lock().unwrap() = engine;
-        *state.load_message.lock().unwrap() = msg;
-    }
-    let _ = if input.autostart { app.autolaunch().enable() } else { app.autolaunch().disable() };
-    if let Some(items) = app.try_state::<TrayItems>() {
-        let _ = items.autostart.set_checked(input.autostart);
-    }
-    if let Some(tray) = app.tray_by_id("tray") {
-        let _ = tray.set_tooltip(Some(format!("Clip Sanitizer - select text and press {}", new.hotkey)));
-    }
-    Ok(view(&app, &state))
 }
 
+#[cfg(not(feature = "enterprise"))]
 fn run_update_check(app: &AppHandle, manual: bool) {
     let state = app.state::<AppState>();
     let (channel, dismissed, enabled) = {
         let s = state.settings.lock().unwrap();
-        (
-            UpdateChannel::parse(&s.update_channel),
-            s.dismissed_update_version.clone(),
-            s.check_updates,
-        )
+        (UpdateChannel::parse(&s.update_channel), s.dismissed_update_version.clone(), s.check_updates)
     };
     if !manual && !enabled {
         return;
@@ -501,11 +688,7 @@ fn run_update_check(app: &AppHandle, manual: bool) {
     let on_progress = move |msg: &str| {
         toast(&app_for_progress, "info", "Updating Clip Sanitizer", msg);
     };
-    let outcome = if manual {
-        run_manual_check(channel, on_progress)
-    } else {
-        run_auto_check(channel, &dismissed, on_progress)
-    };
+    let outcome = if manual { run_manual_check(channel, on_progress) } else { run_auto_check(channel, &dismissed, on_progress) };
     if let Some(ver) = outcome.dismissed_version {
         let mut s = state.settings.lock().unwrap();
         s.dismissed_update_version = ver;
@@ -518,20 +701,36 @@ fn run_update_check(app: &AppHandle, manual: bool) {
     }
 }
 
+/// Personal: rebuild from the patterns file. Enterprise: re-read and re-verify the managed policy.
 #[tauri::command]
 fn reload_patterns(app: AppHandle, state: State<AppState>) -> Result<StateView, String> {
-    let s = state.settings.lock().unwrap().clone();
-    let (engine, msg) = build_engine(&app, &s);
-    *state.engine.lock().unwrap() = engine;
-    *state.load_message.lock().unwrap() = msg;
+    #[cfg(feature = "enterprise")]
+    {
+        managed::reload(&app, managed::Reason::UserRequest);
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let s = state.settings.lock().unwrap().clone();
+        let (engine, msg) = build_engine(&app, &s);
+        *state.engine.lock().unwrap() = Some(engine);
+        *state.load_message.lock().unwrap() = msg;
+    }
     Ok(view(&app, &state))
 }
 
 #[tauri::command]
 fn open_patterns_file(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let path = patterns_path(&app, &state.settings.lock().unwrap());
-    // notepad always exists and handles .json; explorer would depend on file associations
-    std::process::Command::new("notepad.exe").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    #[cfg(feature = "enterprise")]
+    {
+        let _ = &state;
+        Err(managed::deny(&app, "Patterns file"))
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let path = patterns_path(&app, &state.settings.lock().unwrap());
+        // notepad always exists and handles .json; explorer would depend on file associations
+        std::process::Command::new("notepad.exe").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -541,14 +740,40 @@ fn show_main_window(app: AppHandle) {
 
 // ----------------------------------------------------------------------------- main
 
+/// Arguments forwarded by a second launch (single-instance) or given at first launch.
+fn handle_control_args(app: &AppHandle, args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--shutdown") {
+        // Graceful exit requested by an administrator / upgrade script (nothing to save).
+        app.exit(0);
+        return true;
+    }
+    #[cfg(feature = "enterprise")]
+    if args.iter().any(|a| a == "--reload-policy") {
+        let app = app.clone();
+        std::thread::spawn(move || managed::reload(&app, managed::Reason::UserRequest));
+        return true;
+    }
+    false
+}
+
 fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])))
+    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        if !handle_control_args(app, &args) && !args.iter().any(|a| a == "--background") {
+            show_main(app);
+        }
+    }));
+    #[cfg(not(feature = "enterprise"))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])));
+    builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed && !app.state::<AppState>().paused.load(Ordering::SeqCst) {
+                    // Enterprise: a pause set earlier no longer applies once a policy forbids pausing.
+                    #[cfg(feature = "enterprise")]
+                    let paused = app.state::<AppState>().paused.load(Ordering::SeqCst) && managed::pause_allowed(app);
+                    #[cfg(not(feature = "enterprise"))]
+                    let paused = app.state::<AppState>().paused.load(Ordering::SeqCst);
+                    if event.state == ShortcutState::Pressed && !paused {
                         debug_log(app, "hotkey: event received");
                         let app = app.clone();
                         std::thread::spawn(move || sanitize_flow(&app, true));
@@ -558,35 +783,101 @@ fn main() {
         )
         .setup(|app| {
             let handle = app.handle().clone();
-            let settings = load_settings(&handle);
-            let (engine, msg) = build_engine(&handle, &settings);
-            let hotkey = settings.hotkey.clone();
-            app.manage(AppState {
-                engine: Mutex::new(engine),
-                settings: Mutex::new(settings),
-                load_message: Mutex::new(msg),
-                toast_gen: AtomicU64::new(0),
-                busy: AtomicBool::new(false),
-                paused: AtomicBool::new(false),
-            });
-            build_tray(&handle)?;
-            match register_hotkey(&handle, &hotkey) {
-                Ok(()) => toast(&handle, "info", "Clip Sanitizer is running",
-                                format!("Select text anywhere and press {hotkey}")),
-                Err(e) => {
-                    toast(&handle, "error", "Hotkey not available", e);
-                    show_main(&handle);
+            let args: Vec<String> = std::env::args().collect();
+            if args.iter().any(|a| a == "--shutdown") {
+                // Nothing running to shut down: exit without starting.
+                std::process::exit(0);
+            }
+            for label in ["main", "toast"] {
+                if let Some(w) = handle.get_webview_window(label) {
+                    let _ = w.set_title(APP_TITLE);
                 }
             }
-            if !std::env::args().any(|a| a == "--background") && cfg!(debug_assertions) {
-                show_main(&handle);
-            }
+
+            #[cfg(not(feature = "enterprise"))]
             {
+                let settings = load_settings(&handle);
+                let (engine, msg) = build_engine(&handle, &settings);
+                let hotkey = settings.hotkey.clone();
+                app.manage(AppState {
+                    engine: Mutex::new(Some(engine)),
+                    settings: Mutex::new(settings),
+                    load_message: Mutex::new(msg),
+                    toast_gen: AtomicU64::new(0),
+                    busy: AtomicBool::new(false),
+                    paused: AtomicBool::new(false),
+                    hotkey_ok: AtomicBool::new(false),
+                });
+                if clipsan_core::trust::enterprise_installed() {
+                    // The organisation's managed edition owns the hotkey on this computer.
+                    toast(&handle, "info", "ClipSanitizer Enterprise is installed",
+                          "This computer is managed by your organization. The Personal edition will close.");
+                    let h = handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(TOAST_MS + 500));
+                        h.exit(0);
+                    });
+                    return Ok(());
+                }
+                build_tray(&handle)?;
+                match register_hotkey(&handle, &hotkey) {
+                    Ok(()) => {
+                        app.state::<AppState>().hotkey_ok.store(true, Ordering::SeqCst);
+                        toast(&handle, "info", "Clip Sanitizer is running", format!("Select text anywhere and press {hotkey}"))
+                    }
+                    Err(e) => {
+                        toast(&handle, "error", "Hotkey not available", e);
+                        show_main(&handle);
+                    }
+                }
                 let app = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(auto_check_delay());
                     run_update_check(&app, false);
                 });
+            }
+
+            #[cfg(feature = "enterprise")]
+            {
+                // Defence in depth: an Enterprise binary must never run under the Personal identity
+                // (shared settings folder and single-instance channel). build.rs normally guarantees this.
+                if handle.config().identifier != "app.clipsanitizer.enterprise" {
+                    return Err(format!("misbuilt Enterprise binary: identifier is '{}'", handle.config().identifier).into());
+                }
+                let defaults = managed::effective_settings(&Default::default(), &managed::read_prefs(&handle), "");
+                app.manage(AppState {
+                    engine: Mutex::new(None),
+                    settings: Mutex::new(defaults),
+                    load_message: Mutex::new(String::new()),
+                    toast_gen: AtomicU64::new(0),
+                    busy: AtomicBool::new(false),
+                    paused: AtomicBool::new(false),
+                    hotkey_ok: AtomicBool::new(false),
+                    managed: Mutex::new(managed::new_managed(&handle)),
+                });
+                // Verify + activate the policy (registers the hotkey it specifies).
+                managed::startup(&handle);
+                build_tray(&handle)?;
+                let state = app.state::<AppState>();
+                if !state.hotkey_ok.load(Ordering::SeqCst) {
+                    let hk = state.settings.lock().unwrap().hotkey.clone();
+                    match register_hotkey(&handle, &hk) {
+                        Ok(()) => state.hotkey_ok.store(true, Ordering::SeqCst),
+                        Err(e) => toast(&handle, "error", "Hotkey not available", e),
+                    }
+                }
+                let v = managed::view(&handle);
+                if v.operational {
+                    let hk = state.settings.lock().unwrap().hotkey.clone();
+                    toast(&handle, "info", "ClipSanitizer Enterprise is running",
+                          format!("Policy '{}' rev {} · press {hk}", v.policy_name, v.revision));
+                } else {
+                    show_main(&handle);
+                }
+            }
+
+            if !args.iter().any(|a| a == "--background") && cfg!(debug_assertions) {
+                show_main(&handle);
             }
             Ok(())
         })
@@ -604,5 +895,5 @@ fn main() {
             reload_patterns, open_patterns_file, show_main_window
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Clip Sanitizer");
+        .expect("error while running ClipSanitizer");
 }

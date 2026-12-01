@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "enterprise/**"]
   pull_request:
 
 jobs:
@@ -17,10 +17,86 @@ jobs:
         with:
           components: clippy
 
-      - name: Test
-        working-directory: src-tauri
-        run: cargo test
+      - name: Test (core, policy tool, Personal edition)
+        run: cargo test --workspace
 
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy
+      - name: Test (Enterprise edition)
+        run: cargo test -p clip-sanitizer --features enterprise
+        env:
+          CARGO_TARGET_DIR: target/enterprise
+
+      - name: Clippy (core, policy tool, Personal edition)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (Enterprise edition)
+        run: cargo clippy -p clip-sanitizer --features enterprise --all-targets -- -D warnings
+        env:
+          CARGO_TARGET_DIR: target/enterprise
+
+      - name: Validate shipped policy templates with the admin CLI
+        shell: pwsh
+        run: |
+          cargo build -p clipsan-policy
+          foreach ($f in Get-ChildItem policies/examples/*.json) {
+            ./target/debug/clipsan-policy.exe validate $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "$($f.Name) failed validation" }
+          }
+          foreach ($f in Get-ChildItem policies/invalid/*.json) {
+            ./target/debug/clipsan-policy.exe validate $f.FullName | Out-Null
+            if ($LASTEXITCODE -eq 0) { throw "$($f.Name) unexpectedly passed validation" }
+          }
+
+  enterprise-installer:
+    # Real MSI on a real Windows machine: install, policy lifecycle, upgrade, uninstall.
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Enterprise MSI (current version)
+        shell: pwsh
+        run: |
+          .\build.ps1 -Edition Enterprise
+          Copy-Item dist/ClipSanitizer-Enterprise-x64.msi "$env:RUNNER_TEMP/base.msi"
+
+      - name: Enterprise binary contains no update code
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target/enterprise/release/ClipSanitizerEnterprise.exe")
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($needle in "api.github.com", "releases/latest", "SHA256SUMS.txt", "ClipSanitizer-Setup.exe") {
+            if ($text.Contains($needle)) { throw "Enterprise binary contains updater string '$needle'" }
+          }
+
+      - name: Build Enterprise MSI (next patch version, for the upgrade test)
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $m = [regex]::Match($toml, '(?m)^version = "(\d+)\.(\d+)\.(\d+)"')
+          $next = "{0}.{1}.{2}" -f $m.Groups[1].Value, $m.Groups[2].Value, ([int]$m.Groups[3].Value + 1)
+          ($toml -replace '(?m)^version = "\d+\.\d+\.\d+"', "version = `"$next`"") | Set-Content Cargo.toml -NoNewline
+          .\build.ps1 -Edition Enterprise
+          Copy-Item dist/ClipSanitizer-Enterprise-x64.msi "$env:RUNNER_TEMP/upgrade.msi"
+          git checkout -- Cargo.toml
+
+      - name: Installer lifecycle test (elevated runner)
+        shell: powershell
+        run: |
+          .\deploy\tests\Test-EnterpriseInstaller.ps1 -MsiPath "$env:RUNNER_TEMP\base.msi" `
+            -UpgradeMsiPath "$env:RUNNER_TEMP\upgrade.msi" -PolicyTool "$PWD\target\release\clipsan-policy.exe" -LogDir "$env:RUNNER_TEMP\installer-logs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload installer logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-logs
+          path: ${{ runner.temp }}\installer-logs
+          if-no-files-found: ignore

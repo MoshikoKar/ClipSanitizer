@@ -1,9 +1,16 @@
-//! Sanitizing engine (port of log_sanitizer.py).
+//! Sanitizing engine (port of log_sanitizer.py), shared by the Personal and Enterprise editions.
 //!
-//! Every enabled pattern is matched against the ORIGINAL text; overlaps are resolved by priority
-//! (a strictly wider lower-priority match absorbs the narrower ones) and the output is built in a
-//! single pass, so placeholders are never re-matched. Config files use the same JSON format as
-//! the Python Log Sanitizer (`{"patterns": [...]}`).
+//! Every enabled pattern is matched against the ORIGINAL text; overlaps are resolved by precedence
+//! tier, then priority (a strictly wider lower-precedence match absorbs the narrower ones, so it only
+//! ever redacts MORE) and the output is built in a single pass, so placeholders are never re-matched.
+//! Config files use the same JSON format as the Python Log Sanitizer (`{"patterns": [...]}`).
+//!
+//! Precedence (see docs/enterprise/rules-and-precedence.md):
+//!
+//! 1. `Tier::Mandatory`: protected secrets; never affected by exclusions.
+//! 2. `Tier::Include`: organisation "always redact" rules; never affected by exclusions.
+//! 3. Exclusions: drop `Tier::Standard` candidates lying entirely inside an excluded span.
+//! 4. `Tier::Standard`: built-in rules and heuristics (in the Personal edition, every rule).
 
 use fancy_regex::{Captures, Regex, RegexBuilder};
 use hmac::{Hmac, Mac};
@@ -18,7 +25,7 @@ const HASH_LENGTH: usize = 12;
 const BACKTRACK_LIMIT: usize = 1_000_000;
 
 // Horizontal whitespace only: `\s` would let an empty `KEY=` swallow the next line as its value.
-const KV_SEP: &str = r#"["']?[ \t]*[:=][ \t]*["']?"#;
+const KV_SEP: &str = r#"["']?[\t\p{Zs}]*[:=][\t\p{Zs}]*["']?"#;
 const KV_VALUE: &str = r#"(?P<value>(?<=")[^"\r\n]+(?=")|(?<=')[^'\r\n]+(?=')|[^\s,;"'&]+)"#;
 /// Environment qualifiers allowed after a key: POSTGRES_PASSWORD_DEV, REDIS_PORT_PROD, DB_USER_2 ...
 const ENV_SUFFIX: &str = r"(?:[-_](?i:dev|development|prod|production|staging|stage|stg|test|qa|uat|local|remote|primary|secondary|replica|backup|old|new|ro|rw|admin|read|write|\d+))*";
@@ -66,9 +73,12 @@ const ENV_HOST_KEY: &str = r"(?:[A-Z0-9]+_)*(?:HOSTNAME|DOMAIN|FQDN)";
 /// `KEY=value` line regex (value captured as `value`); the value runs to the end of the line.
 fn env_line(key: &str) -> String {
     format!(
-        concat!(r#"(?m)^[ \t]*(?:#[ \t]*)?(?:export[ \t]+)?{key}[ \t]*[=:][ \t]*["']?"#,
+        concat!(r#"(?m)^[\t\p{{Zs}}]*(?:#[\t\p{{Zs}}]*)?(?:export[\t\p{{Zs}}]+)?{key}[\t\p{{Zs}}]*[=:][\t\p{{Zs}}]*["']?"#,
                 r#"(?P<value>(?<=")[^"\r\n]+(?=")|(?<=')[^'\r\n]+(?=')"#,
-                r#"|[^\s"'](?:(?![ \t]+[A-Za-z_][\w.-]*=)[^\r\n])*(?<![ \t]))"#),
+                // Runs of non-space characters joined by spaces; stops before a following ` KEY=` and drops
+                // trailing spaces. Linear: the look-ahead runs once per space run (a per-character
+                // look-ahead over a long space run was quadratic and is not bounded by the backtrack limit).
+                r#"|[^\s"'][^\r\n\t\p{{Zs}}]*(?:[\t\p{{Zs}}]+(?![A-Za-z_][\w.-]*=)[^\r\n\t\p{{Zs}}]+)*)"#),
         key = key
     )
 }
@@ -110,7 +120,9 @@ fn ssn_ok(value: &str) -> bool {
 /// ISO 13616 mod-97 check, so only real IBANs match.
 fn iban_ok(value: &str) -> bool {
     let s: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-    if !(15..=34).contains(&s.len()) {
+    // IBANs are ASCII by definition. `\d` in the rule also matches other scripts' digits, and the byte
+    // slicing below would split a multi-byte character (panic = abort in release).
+    if !(15..=34).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return false;
     }
     let rem = s[4..].chars().chain(s[..4].chars()).try_fold(0u32, |rem, c| {
@@ -158,6 +170,40 @@ const LEGACY_DEFAULT_REGEXES: &[&str] = &[
 
 pub type Validator = fn(&str) -> bool;
 
+/// Precedence class of a pattern. Personal edition uses `Standard` for everything, so ordering is
+/// exactly priority-based as before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// Protected secret categories. Cannot be disabled by policy and is never excluded.
+    Mandatory,
+    /// Organisation "always redact" rules. Never excluded.
+    Include,
+    /// Built-in detection and heuristics. Exclusions may preserve these matches.
+    Standard,
+}
+
+impl Tier {
+    fn group(self) -> u8 {
+        match self {
+            Tier::Mandatory => 0,
+            Tier::Include => 1,
+            Tier::Standard => 2,
+        }
+    }
+
+    pub fn excludable(self) -> bool {
+        self == Tier::Standard
+    }
+}
+
+/// "Preserve" rule: Standard-tier matches lying entirely inside one of its spans are not redacted.
+#[derive(Clone)]
+pub struct Exclusion {
+    pub id: String,
+    pub regex: Regex,
+}
+
 #[derive(Clone)]
 pub struct Pattern {
     pub name: String,
@@ -174,11 +220,37 @@ pub struct Pattern {
     pub builtin: bool,
     /// Only active in Strict mode.
     pub strict_only: bool,
+    pub tier: Tier,
+}
+
+impl Pattern {
+    /// A pattern defined outside the built-in table (policy Include rules, custom pattern files).
+    /// `source` must already have passed `is_risky_regex`; it is compiled with the backtrack limit.
+    pub fn custom(name: &str, source: &str, replacement: &str, priority: i64, case_sensitive: bool, hash: bool)
+        -> Result<Pattern, String> {
+        Ok(Pattern {
+            name: name.to_string(),
+            regex: compile(source, case_sensitive)?,
+            source: source.to_string(),
+            replacement: replacement.to_string(),
+            hash,
+            enabled: true,
+            case_sensitive,
+            comment: String::new(),
+            priority,
+            gate: vec![],
+            validator: None,
+            builtin: false,
+            strict_only: false,
+            tier: Tier::Standard,
+        })
+    }
 }
 
 #[derive(Serialize, Clone)]
 pub struct PatternInfo {
     pub name: String,
+    pub tier: Tier,
     pub enabled: bool,
     pub priority: i64,
     pub hash: bool,
@@ -203,6 +275,9 @@ pub struct SanitizeResult {
     pub total: usize,
     pub segments: Vec<Segment>,
     pub warnings: Vec<String>,
+    /// A pattern hit its backtracking limit, so part of the text may not have been checked by it.
+    /// Enterprise treats this as a failed sanitization (fail closed).
+    pub incomplete: bool,
 }
 
 // ----------------------------------------------------------------------------- helpers
@@ -213,7 +288,7 @@ pub fn is_risky_regex(pattern: &str) -> bool {
     nested.is_match(pattern).unwrap_or(false) || pattern.matches(".*").count() >= 3 || pattern.matches(".+").count() >= 3
 }
 
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for c in s.chars() {
         if "\\.+*?()|[]{}^$#&-~".contains(c) {
@@ -224,11 +299,17 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// `key=value` / `key: value` / `"key": "value"` regex for the given (regex) key alternatives,
+/// capturing the value as `value`. Used by built-ins and by policy key/value rules.
+pub fn key_value_regex(keys: &str) -> String {
+    kv(keys, KV_VALUE, true, "")
+}
+
 fn kv(keys: &str, value: &str, boundary: bool, spaced: &str) -> String {
     let lead = if boundary { "(?<![A-Za-z0-9])" } else { "" };
     let mut key = format!("(?i:{keys}){ENV_SUFFIX}{KV_SEP}");
     if !spaced.is_empty() {
-        key = format!(r#"(?:(?i:{spaced}){ENV_SUFFIX}(?:{KV_SEP}|[ \t]+["']?{SECRETISH})|{key})"#);
+        key = format!(r#"(?:(?i:{spaced}){ENV_SUFFIX}(?:{KV_SEP}|[\t\p{{Zs}}]+["']?{SECRETISH})|{key})"#);
     }
     format!("{lead}{key}{value}")
 }
@@ -244,7 +325,7 @@ fn luhn_ok(value: &str) -> bool {
         .enumerate()
         .map(|(i, d)| if i % 2 == 1 { let x = d * 2; if x > 9 { x - 9 } else { x } } else { *d })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn ipv6_ok(value: &str) -> bool {
@@ -261,7 +342,11 @@ fn env_secret_ok(value: &str) -> bool {
     if is_version_like(&v) {
         return false;
     }
-    let duration = v.len() > 1 && v[..v.len() - 1].chars().all(|c| c.is_ascii_digit()) && "smhdw".contains(&v[v.len() - 1..]);
+    // Char-based: a non-ASCII last character must not split a UTF-8 sequence (panic = abort in release).
+    let duration = match v.char_indices().last() {
+        Some((i, last)) => i > 0 && v[..i].chars().all(|c| c.is_ascii_digit()) && "smhdw".contains(last),
+        None => false,
+    };
     let short_number = v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit());
     !(duration || short_number || ["true", "false", "yes", "no", "on", "off", "null", "none"].contains(&v.as_str()))
 }
@@ -304,7 +389,7 @@ fn tag(name: &str) -> String {
     if t.is_empty() { "VALUE".into() } else { t }
 }
 
-fn compile(source: &str, case_sensitive: bool) -> Result<Regex, String> {
+pub fn compile(source: &str, case_sensitive: bool) -> Result<Regex, String> {
     let full = if case_sensitive { source.to_string() } else { format!("(?i){source}") };
     RegexBuilder::new(&full)
         .backtrack_limit(BACKTRACK_LIMIT)
@@ -486,11 +571,11 @@ fn default_specs() -> Vec<Spec> {
         spec("MACAddress", format!(r"\b{HEX}{{2}}(?:[:-]{HEX}{{2}}){{5}}\b"), "<MAC>", 65, "MAC addresses"),
         spec("IPv6", format!(r"(?<![\w:.])(?:{HEX}{{0,4}}:){{2,7}}{HEX}{{0,4}}(?:%[\w.-]+)?(?![\w:.])"), "<IPV6>", 62,
              "IPv6 addresses (validated)").gate(&[":"]).validate(ipv6_ok),
-        spec("PortSpec", format!(r#"(?<![A-Za-z0-9])(?i:port){ENV_SUFFIX}(?:["']?[ \t]*[:=][ \t]*["']?|[ \t]+)(?P<value>\d{{1,5}})\b"#),
+        spec("PortSpec", format!(r#"(?<![A-Za-z0-9])(?i:port){ENV_SUFFIX}(?:["']?[\t\p{{Zs}}]*[:=][\t\p{{Zs}}]*["']?|[\t\p{{Zs}}]+)(?P<value>\d{{1,5}})\b"#),
              "<PORT>", 60, "port=8080 / port 443 / REDIS_PORT_DEV=6379").gate(&["port"]),
         spec("URLPort", r"\b[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/\s@]+@)?[^/\s:@\[\]]+:(?P<value>\d{1,5})(?!\d)", "<PORT>", 60,
              "Port in a URL: http://host:9175").gate(&["://"]),
-        spec("HighEntropy", r#"[=:][ \t]*["']?(?P<value>[A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/=_-])"#, "<SECRET>", 50,
+        spec("HighEntropy", r#"[=:][\t\p{Zs}]*["']?(?P<value>[A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/=_-])"#, "<SECRET>", 50,
              "Long hex / base64 values after = or : (32+ chars), whatever the key").hashed().validate(high_entropy_ok)
             .gate(&["=", ":"]),
         spec("InternalHost", concat!(r"(?i)(?<![\w.@-])(?!host\.docker\.internal(?![\w-]))(?:[a-z0-9-]+\.)+",
@@ -527,6 +612,7 @@ fn default_specs() -> Vec<Spec> {
 pub struct Engine {
     patterns: Vec<Pattern>, // kept sorted in application order
     strict: bool,
+    excludes: Vec<Exclusion>,
 }
 
 impl Default for Engine {
@@ -555,13 +641,14 @@ impl Engine {
                 validator: s.validator,
                 builtin: true,
                 strict_only: s.strict,
+                tier: Tier::Standard,
             })
             .collect();
         let mut add = |name: &str, regex: String, repl: &str, comment: &str, gate: Vec<String>| {
             patterns.push(Pattern {
                 name: name.into(), regex: compile(&regex, false).expect("system pattern"), source: regex,
                 replacement: repl.into(), hash: false, enabled: true, case_sensitive: false, comment: comment.into(),
-                priority: 50, gate, validator: None, builtin: true, strict_only: false,
+                priority: 50, gate, validator: None, builtin: true, strict_only: false, tier: Tier::Standard,
             });
         };
         for (name, value, repl, comment) in [("Username", username, "<USERNAME>", "Current Windows user name"),
@@ -587,14 +674,15 @@ impl Engine {
         if let Some(p) = patterns.iter_mut().find(|p| p.name == "LearnedOrg") {
             p.strict_only = true;
         }
-        let mut engine = Engine { patterns, strict: false };
+        let mut engine = Engine { patterns, strict: false, excludes: Vec::new() };
         engine.sort();
         engine
     }
 
     fn sort(&mut self) {
         self.patterns.sort_by(|a, b| {
-            b.priority.cmp(&a.priority).then(b.source.chars().count().cmp(&a.source.chars().count())).then(a.name.cmp(&b.name))
+            a.tier.group().cmp(&b.tier.group())
+                .then(b.priority.cmp(&a.priority)).then(b.source.chars().count().cmp(&a.source.chars().count())).then(a.name.cmp(&b.name))
         });
     }
 
@@ -611,7 +699,7 @@ impl Engine {
         }
         static DECLARED: OnceLock<Regex> = OnceLock::new();
         let re = DECLARED.get_or_init(|| {
-            Regex::new(r#"(?m)^[ \t]*(?:export[ \t]+)?(?:[A-Z0-9]+_)*(?:DOMAIN|HOSTNAME|FQDN)[ \t]*[=:][ \t]*["']?([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})"#)
+            Regex::new(r#"(?m)^[\t\p{Zs}]*(?:export[\t\p{Zs}]+)?(?:[A-Z0-9]+_)*(?:DOMAIN|HOSTNAME|FQDN)[\t\p{Zs}]*[=:][\t\p{Zs}]*["']?([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})"#)
                 .expect("declared-domain regex")
         });
         let mut labels: Vec<String> = Vec::new();
@@ -647,7 +735,7 @@ impl Engine {
         self.patterns
             .iter()
             .map(|p| PatternInfo {
-                name: p.name.clone(), enabled: p.enabled, priority: p.priority, hash: p.hash,
+                name: p.name.clone(), tier: p.tier, enabled: p.enabled, priority: p.priority, hash: p.hash,
                 case_sensitive: p.case_sensitive, builtin: p.builtin, strict_only: p.strict_only, comment: p.comment.clone(), regex: p.source.clone(),
             })
             .collect()
@@ -663,6 +751,126 @@ impl Engine {
     fn upsert(&mut self, p: Pattern) {
         self.patterns.retain(|x| x.name != p.name);
         self.patterns.push(p);
+    }
+
+    /// A placeholder this engine itself can produce: `<HASHED_X_0123456789AB>` or some rule's replacement.
+    fn is_generated_placeholder(&self, value: &str) -> bool {
+        static HASHED: OnceLock<Regex> = OnceLock::new();
+        let re = HASHED.get_or_init(|| Regex::new(r"^<HASHED_[A-Z0-9_]+_[0-9A-F]{12}>$").expect("hashed regex"));
+        re.is_match(value).unwrap_or(false) || self.patterns.iter().any(|p| p.replacement == value)
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    pub fn has_pattern(&self, name: &str) -> bool {
+        self.patterns.iter().any(|p| p.name == name)
+    }
+
+    /// Names of the built-in patterns, in application order.
+    pub fn builtin_names(&self) -> Vec<String> {
+        self.patterns.iter().filter(|p| p.builtin).map(|p| p.name.clone()).collect()
+    }
+
+    /// Change a pattern's precedence tier (e.g. mark a built-in as mandatory). Returns false if unknown.
+    pub fn set_tier(&mut self, name: &str, tier: Tier) -> bool {
+        let found = match self.patterns.iter_mut().find(|p| p.name == name) {
+            Some(p) => { p.tier = tier; true }
+            None => false,
+        };
+        self.sort();
+        found
+    }
+
+    /// Add (or replace, by name) a pattern and keep application order.
+    pub fn add_pattern(&mut self, p: Pattern) {
+        self.upsert(p);
+        self.sort();
+    }
+
+    pub fn add_exclusion(&mut self, exclusion: Exclusion) {
+        self.excludes.push(exclusion);
+    }
+
+    pub fn exclusion_count(&self) -> usize {
+        self.excludes.len()
+    }
+
+    /// Raw spans (before overlap resolution) found by every enabled pattern of `tier` in this mode.
+    /// Used by policy validation to detect exclusions that would touch protected secrets.
+    pub fn tier_spans(&self, text: &str, tier: Tier) -> Vec<(usize, usize, String)> {
+        let lowered = text.to_lowercase();
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        for p in self.patterns.iter().filter(|p| p.tier == tier && self.active(p, &lowered)) {
+            for (s, e, _, _) in self.candidates(p, 0, text, b"probe", &mut warnings) {
+                out.push((s, e, p.name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Spans each exclusion matches in `text`: (start, end, exclusion id).
+    pub fn exclusion_spans(&self, text: &str) -> Vec<(usize, usize, String)> {
+        let mut out: Vec<(usize, usize, String)> = self.excludes.iter()
+            .flat_map(|x| regex_spans(&x.regex, text).into_iter().map(|(s, e)| (s, e, x.id.clone())))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn active(&self, p: &Pattern, lowered: &str) -> bool {
+        p.enabled && !(p.strict_only && !self.strict) && (p.gate.is_empty() || p.gate.iter().any(|g| lowered.contains(g.as_str())))
+    }
+
+    /// Matches of one pattern as (start, end, replacement, pattern index). Validators, placeholders and
+    /// empty matches are filtered out here.
+    fn candidates(&self, p: &Pattern, idx: usize, text: &str, salt: &[u8], warnings: &mut Vec<String>)
+        -> Vec<(usize, usize, String, usize)> {
+        static TEMPLATE: OnceLock<Regex> = OnceLock::new();
+        let template_re = TEMPLATE.get_or_init(|| Regex::new(r"\\(?:\d|g<)").unwrap());
+        let value_group = p.regex.capture_names().any(|n| n == Some(VALUE_GROUP));
+        let template = p.regex.captures_len() > 1 && template_re.is_match(&p.replacement).unwrap_or(false);
+        let mut cands = Vec::new();
+        for caps in p.regex.captures_iter(text) {
+            let caps = match caps {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings.push(format!("Pattern '{}' stopped early: {e}", p.name));
+                    break;
+                }
+            };
+            let m = if value_group { caps.name(VALUE_GROUP) } else { caps.get(0) };
+            let Some(m) = m else { continue };
+            if m.start() == m.end() { continue; }
+            let value = m.as_str();
+            if is_placeholder(value) && (p.tier != Tier::Mandatory || self.is_generated_placeholder(value)) { continue; }
+            if let Some(v) = p.validator { if !v(value) { continue; } }
+            let repl = if p.hash {
+                let mut mac = Hmac::<Sha256>::new_from_slice(salt).expect("hmac key");
+                mac.update(value.as_bytes());
+                let hex = hex::encode_upper(mac.finalize().into_bytes());
+                format!("<HASHED_{}_{}>", tag(&p.name), &hex[..HASH_LENGTH])
+            } else if template {
+                expand(&p.replacement, &caps)
+            } else {
+                p.replacement.clone()
+            };
+            cands.push((m.start(), m.end(), repl, idx));
+        }
+        // merge_spans needs sorted, non-overlapping candidates. Matches are produced in order, but a `value`
+        // group can sit outside its match (e.g. inside a look-ahead), so normalise: keep the first of overlaps.
+        cands.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
+        let mut end = 0;
+        cands.retain(|c| {
+            let keep = c.0 >= end;
+            if keep {
+                end = c.1;
+            }
+            keep
+        });
+        cands
     }
 
     /// Merge patterns from a config JSON string. Returns a human-readable summary.
@@ -725,6 +933,7 @@ impl Engine {
             validator: None,
             builtin: false,
             strict_only: false,
+            tier: Tier::Standard,
         })
     }
 
@@ -738,45 +947,34 @@ impl Engine {
 
     fn sanitize_core(&self, text: &str, salt: &[u8]) -> SanitizeResult {
         let lowered = text.to_lowercase();
-        let template_re = Regex::new(r"\\(?:\d|g<)").unwrap();
         let mut accepted: Vec<(usize, usize, String, usize)> = Vec::new();
         let mut warnings = Vec::new();
+        // Computed lazily: most texts never need them.
+        let mut excluded: Option<SpanIndex> = None;
+        let placeholders = placeholder_spans(text);
 
         for (idx, p) in self.patterns.iter().enumerate() {
-            if !p.enabled || (p.strict_only && !self.strict) || (!p.gate.is_empty() && !p.gate.iter().any(|g| lowered.contains(g.as_str()))) {
+            if !self.active(p, &lowered) {
                 continue;
             }
-            let value_group = p.regex.capture_names().any(|n| n == Some(VALUE_GROUP));
-            let template = p.regex.captures_len() > 1 && template_re.is_match(&p.replacement).unwrap_or(false);
-            let mut cands = Vec::new();
-            for caps in p.regex.captures_iter(text) {
-                let caps = match caps {
-                    Ok(c) => c,
-                    Err(e) => {
-                        warnings.push(format!("Pattern '{}' stopped early: {e}", p.name));
-                        break;
-                    }
-                };
-                let m = if value_group { caps.name(VALUE_GROUP) } else { caps.get(0) };
-                let Some(m) = m else { continue };
-                if m.start() == m.end() { continue; }
-                let value = m.as_str();
-                if is_placeholder(value) { continue; }
-                if let Some(v) = p.validator { if !v(value) { continue; } }
-                let repl = if p.hash {
-                    let mut mac = Hmac::<Sha256>::new_from_slice(salt).expect("hmac key");
-                    mac.update(value.as_bytes());
-                    let hex = hex::encode_upper(mac.finalize().into_bytes());
-                    format!("<HASHED_{}_{}>", tag(&p.name), &hex[..HASH_LENGTH])
-                } else if template {
-                    expand(&p.replacement, &caps)
-                } else {
-                    p.replacement.clone()
-                };
-                cands.push((m.start(), m.end(), repl, idx));
+            let mut cands = self.candidates(p, idx, text, salt, &mut warnings);
+            // Text inside an existing placeholder (<HOST>, <HASHED_...>) is never re-sanitized. Mandatory rules
+            // ignore look-alike brackets, so wrapping a secret in <...> cannot shield it.
+            if !placeholders.is_empty() && p.tier != Tier::Mandatory {
+                cands.retain(|c| !placeholders.contains(c.0, c.1));
+            }
+            // Exclusions only ever preserve Standard-tier matches, and only when the whole match lies
+            // inside an excluded span: a partial overlap is still redacted so no fragment leaks.
+            if p.tier.excludable() && !self.excludes.is_empty() && !cands.is_empty() {
+                let spans = excluded.get_or_insert_with(|| {
+                    SpanIndex::new(self.exclusion_spans(text).into_iter().map(|(s, e, _)| (s, e)).collect())
+                });
+                cands.retain(|c| !spans.contains(c.0, c.1));
             }
             if !cands.is_empty() {
-                accepted = merge_spans(accepted, cands);
+                // A credential match that crosses an earlier one widens it instead of being dropped.
+                let widen = p.tier == Tier::Mandatory || crate::policy::MANDATORY_BUILTINS.contains(&p.name.as_str());
+                accepted = merge_spans(accepted, cands, widen);
             }
         }
 
@@ -785,6 +983,9 @@ impl Engine {
         let mut counts: HashMap<usize, usize> = HashMap::new();
         let mut pos = 0;
         for (s, e, r, idx) in &accepted {
+            if *s < pos {
+                continue; // never happens with normalised candidates; never slice backwards
+            }
             if *s > pos {
                 segments.push(Segment { text: text[pos..*s].to_string(), hit: None });
             }
@@ -800,14 +1001,87 @@ impl Engine {
         out.push_str(&text[pos..]);
         let mut counts: Vec<(String, usize)> = counts.into_iter().map(|(i, n)| (self.patterns[i].name.clone(), n)).collect();
         counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        SanitizeResult { total: accepted.len(), text: out, counts, segments, warnings }
+        SanitizeResult { total: accepted.len(), text: out, counts, segments, incomplete: !warnings.is_empty(), warnings }
+    }
+}
+
+/// Non-empty spans of a regex in `text` (the `value` group when present, else the whole match).
+pub fn regex_spans(re: &Regex, text: &str) -> Vec<(usize, usize)> {
+    let value_group = re.capture_names().any(|n| n == Some(VALUE_GROUP));
+    let mut out = Vec::new();
+    for caps in re.captures_iter(text) {
+        let Ok(caps) = caps else { break };
+        let m = if value_group { caps.name(VALUE_GROUP) } else { caps.get(0) };
+        if let Some(m) = m.filter(|m| m.start() < m.end()) {
+            out.push((m.start(), m.end()));
+        }
+    }
+    out
+}
+
+/// Names of every built-in rule, including the machine-specific ones (Username, Hostname,
+/// CompanyDomain ...), WITHOUT compiling any regex. Must stay in sync with `Engine::with_defaults`
+/// (checked by a test).
+/// Built-ins that exist only when this computer's user / host / DNS domain allow it (and whose target
+/// comes from the process environment). A policy cannot rely on them being present.
+pub const MACHINE_DEPENDENT_RULES: [&str; 3] = ["Username", "Hostname", "CompanyDomain"];
+
+/// Built-ins that only run in Strict mode.
+pub fn strict_only_rule_names() -> Vec<String> {
+    default_specs().into_iter().filter(|s| s.strict).map(|s| s.name.to_string()).chain(["LearnedOrg".to_string()]).collect()
+}
+
+pub fn builtin_rule_names() -> Vec<String> {
+    default_specs().into_iter().map(|s| s.name.to_string())
+        .chain(["Username", "Hostname", "CompanyDomain", "LearnedDomain", "LearnedOrg", "FilePath_Username"].map(String::from))
+        .collect()
+}
+
+/// Spans of placeholders already present in the input (`<EMAIL>`, `<HASHED_PASSWORD_3F2A...>`).
+fn placeholder_spans(text: &str) -> SpanIndex {
+    if !text.contains('<') {
+        return SpanIndex::new(Vec::new());
+    }
+    static PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
+    let re = PLACEHOLDER.get_or_init(|| Regex::new(r"<[A-Z][A-Z0-9_:]*>").expect("placeholder regex"));
+    SpanIndex::new(re.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect())
+}
+
+/// Sorted spans with a running maximum of their ends, so containment checks are O(log n).
+struct SpanIndex {
+    starts: Vec<usize>,
+    max_end: Vec<usize>,
+}
+
+impl SpanIndex {
+    fn new(mut spans: Vec<(usize, usize)>) -> Self {
+        spans.sort_unstable();
+        let mut max_end = Vec::with_capacity(spans.len());
+        let mut m = 0;
+        for (_, e) in &spans {
+            m = m.max(*e);
+            max_end.push(m);
+        }
+        SpanIndex { starts: spans.into_iter().map(|(s, _)| s).collect(), max_end }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    /// True if [s, e) lies entirely inside one of the spans.
+    fn contains(&self, s: usize, e: usize) -> bool {
+        let upto = self.starts.partition_point(|ss| *ss <= s);
+        upto > 0 && self.max_end[upto - 1] >= e
     }
 }
 
 /// Merge one pattern's (sorted, non-overlapping) matches into the accepted spans.
 /// No overlap: keep. Strictly covers accepted spans: replace them (redacts more).
-/// Inside / crossing / identical to an accepted span: drop (higher priority already won).
-fn merge_spans<T>(accepted: Vec<(usize, usize, String, T)>, candidates: Vec<(usize, usize, String, T)>)
+/// Inside / identical to an accepted span: drop (higher priority already won). Crossing: drop, except
+/// for credential rules (`widen`): then the union is redacted with the accepted (higher-precedence)
+/// replacement, so no fragment of the secret survives.
+fn merge_spans<T>(accepted: Vec<(usize, usize, String, T)>, candidates: Vec<(usize, usize, String, T)>, widen: bool)
     -> Vec<(usize, usize, String, T)> {
     if accepted.is_empty() {
         return candidates;
@@ -833,10 +1107,23 @@ fn merge_spans<T>(accepted: Vec<(usize, usize, String, T)>, candidates: Vec<(usi
         let (first, last) = (acc[i].as_ref().unwrap(), acc[j - 1].as_ref().unwrap());
         let covers = first.0 >= cs && last.1 <= ce;
         let identical = j - i == 1 && first.0 == cs && first.1 == ce;
+        let inside = j - i == 1 && first.0 <= cs && first.1 >= ce;
         if covers && !identical {
-            for k in i..j { acc[k] = None; }
+            for slot in &mut acc[i..j] { *slot = None; }
             out.push(cand);
             i = j;
+        } else if widen && !inside && !identical {
+            // Crossing: redact the union with the higher-precedence replacement. Dropping the candidate
+            // would leave the part of it outside the accepted span (e.g. `password=Prefix-----BEGIN ...`).
+            let (start, end) = (first.0.min(cs), last.1.max(ce));
+            let mut union = acc[i].take().unwrap();
+            for slot in &mut acc[i + 1..j] { *slot = None; }
+            union.0 = start;
+            union.1 = end;
+            // Keep it in the accepted stream so later candidates are compared against the wider span.
+            // (end <= acc[j].0, so it overlaps no later accepted span.)
+            acc[j - 1] = Some(union);
+            i = j - 1;
         }
     }
     out.extend(acc.into_iter().skip(i).flatten());

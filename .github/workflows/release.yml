@@ -45,9 +45,17 @@ jobs:
             echo ""
             echo "### Downloads"
             echo ""
-            echo "- \`ClipSanitizer-Setup.exe\` - per-user installer"
+            echo "**Personal edition**"
+            echo ""
+            echo "- \`ClipSanitizer-Setup.exe\` / \`ClipSanitizer-Personal-Setup.exe\` - per-user installer (same file)"
             echo "- \`ClipSanitizer-portable.zip\` - portable exe + \`portable.txt\`"
-            echo "- \`SHA256SUMS.txt\` - SHA-256 checksums (required by the in-app updater)"
+            echo ""
+            echo "**Enterprise edition** (organisation-managed; deploy with your own tools)"
+            echo ""
+            echo "- \`ClipSanitizer-Enterprise-x64.msi\` - per-machine MSI"
+            echo "- \`ClipSanitizer-Enterprise-AdminKit.zip\` - policy tool, schema, example policies, deployment scripts, docs"
+            echo ""
+            echo "- \`SHA256SUMS.txt\` - SHA-256 checksums (required by the Personal in-app updater)"
             echo ""
             echo "### SHA-256"
             echo ""
@@ -66,7 +74,10 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/ClipSanitizer-Setup.exe
+            dist/ClipSanitizer-Personal-Setup.exe
             dist/ClipSanitizer-portable.zip
+            dist/ClipSanitizer-Enterprise-x64.msi
+            dist/ClipSanitizer-Enterprise-AdminKit.zip
             dist/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

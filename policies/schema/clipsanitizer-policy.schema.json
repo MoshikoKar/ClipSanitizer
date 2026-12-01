@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MoshikoKar/ClipSanitizer/policies/schema/clipsanitizer-policy.schema.json",
+  "title": "ClipSanitizer Enterprise policy (schema_version 1)",
+  "description": "Unsigned source policy. Sign it with `clipsan-policy sign` before deployment; the agent only accepts the signed envelope. The agent additionally enforces rules this schema cannot express (mandatory rules, conflicts, regex safety) - run `clipsan-policy validate`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "policy_id", "name", "organization", "revision", "created", "sanitization"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "const": 1, "description": "Policy format version. This agent supports 1." },
+    "policy_id": { "$ref": "#/$defs/id", "description": "Stable identifier of this policy lineage (e.g. contoso-default). Machines can be pinned to one id (RequiredPolicyId)." },
+    "name": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Shown to users in the status bar." },
+    "organization": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "revision": { "type": "integer", "minimum": 0, "description": "Increase for every change. Agents refuse a lower revision than one they already accepted (rollback protection)." },
+    "revision_epoch": { "type": "integer", "minimum": 0, "default": 0, "description": "Increase ONLY for an authorised recovery that needs to go back to a lower revision number." },
+    "created": { "$ref": "#/$defs/utc" },
+    "valid_from": { "$ref": "#/$defs/utc", "description": "Policy is refused before this time." },
+    "valid_until": { "$ref": "#/$defs/utc", "description": "Policy is refused (and sanitizing disabled) from this time." },
+    "min_agent_version": { "type": "string", "pattern": "^v?\\d+\\.\\d+\\.\\d+", "description": "Older agents refuse the policy (fail closed)." },
+    "sanitization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["standard", "strict"], "description": "strict also hides every URL host, system / Windows paths and the organisation name." },
+        "disabled_builtin_rules": {
+          "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/builtinRule" },
+          "description": "Built-in rules to switch off. Mandatory rules cannot be listed here."
+        }
+      }
+    },
+    "mandatory_rules": {
+      "type": "array", "uniqueItems": true, "items": { "type": "string" },
+      "description": "Extra built-in rule names and/or include rule ids that no exclusion may override and that cannot be disabled."
+    },
+    "include_rules": { "type": "array", "items": { "$ref": "#/$defs/includeRule" }, "description": "Always-redact rules." },
+    "exclude_rules": { "type": "array", "items": { "$ref": "#/$defs/excludeRule" }, "description": "Preserve rules. They only affect built-in (standard) detections, never mandatory or include rules." },
+    "user_preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hotkey": { "$ref": "#/$defs/prefString" },
+        "paste_after": { "$ref": "#/$defs/prefBool" },
+        "show_notifications": { "$ref": "#/$defs/prefBool" }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_clipboard_fallback": { "type": "boolean", "default": true, "description": "Hotkey with nothing selected sanitizes the existing clipboard text." },
+        "allow_pause": { "type": "boolean", "default": true, "description": "Users may pause the hotkey from the tray." },
+        "max_input_bytes": { "type": "integer", "minimum": 1024, "maximum": 268435456, "default": 8388608 }
+      }
+    },
+    "metadata": { "type": "object", "description": "Free-form administrative data (owner, contact, change ticket). Never interpreted. Do not put secrets here." }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+    "utc": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$", "description": "RFC 3339 UTC, e.g. 2026-11-30T00:00:00Z" },
+    "placeholder": { "type": "string", "pattern": "^<[A-Z][A-Z0-9_:]*>$", "maxLength": 64 },
+    "matchType": {
+      "enum": ["literal", "literal_ci", "regex", "key_value", "domain", "field"],
+      "description": "literal / literal_ci: exact text (whole word at word edges). regex: regular expression (group `value` limits the replacement). key_value: value after key= / key: / \"key\": . domain: a DNS name and its sub-domains. field: JSON \"key\": value or XML <key>value</key>."
+    },
+    "example": {
+      "type": "object", "additionalProperties": false, "required": ["input", "expected"],
+      "properties": { "input": { "type": "string" }, "expected": { "type": "string", "description": "Hashed placeholders are compared without their digits: write <HASHED_RULE_ID>." } }
+    },
+    "includeRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "type", "expression"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string" },
+        "enabled": { "type": "boolean", "default": true },
+        "type": { "$ref": "#/$defs/matchType" },
+        "expression": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "replacement": { "$ref": "#/$defs/placeholder", "default": "<REDACTED>" },
+        "hash": { "type": "boolean", "default": false, "description": "Use <HASHED_ID_xxxxxxxxxxxx> (same value -> same placeholder within one sanitization)." },
+        "priority": { "type": "integer", "default": 100 },
+        "case_sensitive": { "type": "boolean" },
+        "examples": { "type": "array", "items": { "$ref": "#/$defs/example" } }
+      }
+    },
+    "excludeRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "type", "expression"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string" },
+        "enabled": { "type": "boolean", "default": true },
+        "type": { "$ref": "#/$defs/matchType" },
+        "expression": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "case_sensitive": { "type": "boolean" },
+        "examples": { "type": "array", "items": { "$ref": "#/$defs/example" } }
+      }
+    },
+    "prefBool": {
+      "type": "object", "additionalProperties": false, "required": ["default"],
+      "properties": { "default": { "type": "boolean" }, "user_configurable": { "type": "boolean", "default": false } }
+    },
+    "prefString": {
+      "type": "object", "additionalProperties": false, "required": ["default"],
+      "properties": { "default": { "type": "string", "pattern": "\\+" }, "user_configurable": { "type": "boolean", "default": false } }
+    },
+    "builtinRule": {
+      "enum": [
+        "AuthHeader", "CompanyDomain", "CreditCard", "DisplayName", "DistinguishedName_CN", "DistinguishedName_DC",
+        "Email", "EncodedEmail", "EnvAddress", "EnvBank", "EnvCard", "EnvDOB", "EnvHost", "EnvName", "EnvPassport",
+        "EnvPhone", "EnvPin", "EnvSSN", "FilePath_Username", "GUID", "HighEntropy", "Hostname", "IBAN", "IP", "IPPort",
+        "IPv6", "InternalHost", "LearnedDomain", "LearnedOrg", "LegacyExchangeDN", "MACAddress", "MailNickname",
+        "ObjectCategory", "PersonNameJSON", "Phone", "PortSpec", "ProxyAddresses", "SAMAccountName", "SID", "SSN",
+        "SecretPath", "ShowInAddressBook", "SystemPath", "Timestamp", "UNCPath", "URLHost", "URLPort", "UserField",
+        "Username", "WindowsPath"
+      ],
+      "description": "Built-in rules that may be disabled. Mandatory credential rules are intentionally absent."
+    }
+  }
+}

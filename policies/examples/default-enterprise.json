@@ -1,0 +1,34 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-default",
+  "name": "Contoso default sanitization policy",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "revision_epoch": 0,
+  "created": "2026-11-30T00:00:00Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": {
+    "mode": "standard",
+    "disabled_builtin_rules": []
+  },
+  "mandatory_rules": [],
+  "include_rules": [],
+  "exclude_rules": [],
+  "user_preferences": {
+    "hotkey": { "default": "Ctrl+Alt+C", "user_configurable": true },
+    "paste_after": { "default": false, "user_configurable": true },
+    "show_notifications": { "default": true, "user_configurable": true }
+  },
+  "security": {
+    "allow_clipboard_fallback": true,
+    "allow_pause": true,
+    "max_input_bytes": 8388608
+  },
+  "metadata": {
+    "owner": "IT Security",
+    "contact": "secops@contoso.example",
+    "change_reference": "CHG-0001",
+    "notes": "Baseline: all built-in rules, Standard mode, harmless preferences left to users."
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-internal-hosts",
+  "name": "Contoso internal host and project name redaction",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "created": "2026-11-30T00:00:00Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": { "mode": "standard" },
+  "include_rules": [
+    {
+      "id": "corp-domain",
+      "name": "Internal DNS domain",
+      "description": "Every host under corp.contoso.example, e.g. build01.corp.contoso.example.",
+      "type": "domain",
+      "expression": "corp.contoso.example",
+      "replacement": "<INTERNAL_HOST>",
+      "examples": [
+        { "input": "Connecting to build01.corp.contoso.example:443 failed", "expected": "Connecting to <INTERNAL_HOST>:443 failed" },
+        { "input": "see https://wiki.corp.contoso.example/runbooks/db", "expected": "see https://<INTERNAL_HOST>/runbooks/db" },
+        { "input": "public site www.contoso.example is fine", "expected": "public site www.contoso.example is fine" }
+      ]
+    },
+    {
+      "id": "project-codename",
+      "name": "Unannounced project code name",
+      "description": "The code name in any letter case, as a whole word.",
+      "type": "literal_ci",
+      "expression": "Falcon",
+      "replacement": "<PROJECT>",
+      "examples": [
+        { "input": "FALCON rollout blocked by falcon-api errors", "expected": "<PROJECT> rollout blocked by <PROJECT>-api errors" },
+        { "input": "Falconry club meets Tuesday", "expected": "Falconry club meets Tuesday" }
+      ]
+    }
+  ]
+}

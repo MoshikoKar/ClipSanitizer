@@ -1,3 +1,4 @@
+/target/
 /src-tauri/target/
 /src-tauri/gen/
 /dist/
@@ -10,6 +11,10 @@
 *.pem
 *.p12
 credentials.json
+# Policy signing keys and organisation-signed policies never belong in the repository
+*.private.json
+*.signed.json
+*.pfx
 **/secrets/**
 
 # Local sample inputs (not release artifacts)
@@ -24,3 +29,7 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+
+# test files
+/test/
+

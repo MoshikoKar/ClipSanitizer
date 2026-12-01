@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ClipSanitizer Enterprise",
+  "mainBinaryName": "ClipSanitizerEnterprise",
+  "identifier": "app.clipsanitizer.enterprise",
+  "bundle": {
+    "targets": ["msi"],
+    "publisher": "ClipSanitizer",
+    "shortDescription": "Organisation-managed clipboard sanitizer",
+    "resources": {
+      "../target/release/clipsan-policy.exe": "clipsan-policy.exe"
+    },
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": { "type": "skip" },
+      "wix": {
+        "upgradeCode": "3E0FDAC5-EE62-4B4B-871D-D2A03A2E1E4A",
+        "fragmentPaths": ["wix/enterprise.wxs"],
+        "componentGroupRefs": ["ClipSanitizerEnterprise"]
+      }
+    }
+  }
+}

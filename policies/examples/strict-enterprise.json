@@ -1,0 +1,31 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-strict",
+  "name": "Contoso strict sanitization policy (regulated teams)",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "created": "2026-11-30T00:00:00Z",
+  "valid_until": "2027-12-31T23:59:59Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": {
+    "mode": "strict",
+    "disabled_builtin_rules": []
+  },
+  "mandatory_rules": ["AuthHeader", "EnvPin", "Email", "IP", "IPPort", "IPv6", "CreditCard", "SSN", "IBAN", "Phone"],
+  "user_preferences": {
+    "hotkey": { "default": "Ctrl+Alt+C", "user_configurable": false },
+    "paste_after": { "default": false, "user_configurable": false },
+    "show_notifications": { "default": true, "user_configurable": true }
+  },
+  "security": {
+    "allow_clipboard_fallback": false,
+    "allow_pause": false,
+    "max_input_bytes": 4194304
+  },
+  "metadata": {
+    "owner": "IT Security",
+    "change_reference": "CHG-0002",
+    "notes": "Strict mode, personal data made mandatory, hotkey and paste behaviour locked, expires end of 2027."
+  }
+}

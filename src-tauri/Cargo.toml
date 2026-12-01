@@ -1,29 +1,35 @@
 [package]
 name = "clip-sanitizer"
-version = "0.2.3"
+version.workspace = true
 description = "Tray app: select text, press a hotkey, get a sanitized copy on the clipboard"
 edition = "2021"
 publish = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
 
 [dependencies]
+clipsan-core = { path = "../crates/clipsan-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-fancy-regex = "0.14"
-hmac = "0.12"
+getrandom = "0.2"
 sha2 = "0.10"
 hex = "0.4"
-getrandom = "0.2"
 arboard = "3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -32,10 +38,6 @@ windows-sys = { version = "0.59", features = [
 # Embeds the ui/ folder so a plain `cargo build --release` produces a working exe.
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
-panic = "abort"
+# Compile-time edition switch. Enterprise: signed organisation policy, locked settings, no GitHub
+# updater (the update module is not even compiled in). Cannot be toggled by any configuration file.
+enterprise = []

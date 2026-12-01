@@ -10,40 +10,58 @@
   <header class="bar">
     <div class="brand">
       <img src="icon.png" alt="" width="22" height="22">
-      <span>Clip Sanitizer</span>
+      <span id="brand-name">Clip Sanitizer</span>
       <span class="version" id="version"></span>
+      <span class="edition-badge" id="edition-badge" hidden>Managed by your organization</span>
     </div>
     <div class="hint" id="hint">Select text anywhere and press <kbd id="hint-key">Ctrl+Alt+C</kbd></div>
     <button class="ghost" id="settings-btn" aria-expanded="false">Settings</button>
   </header>
 
+  <section class="managed" id="managed" hidden aria-live="polite">
+    <div class="managed-row">
+      <span class="pill" id="m-pill">Checking</span>
+      <span class="m-policy" id="m-policy"></span>
+      <span class="m-meta" id="m-meta"></span>
+      <span class="spacer"></span>
+      <button class="ghost" id="m-reload">Reload policy</button>
+      <button class="ghost" id="m-more" aria-expanded="false" aria-controls="m-details">Details</button>
+    </div>
+    <p class="m-message" id="m-message" hidden></p>
+    <dl class="m-details" id="m-details" hidden></dl>
+  </section>
+
   <section class="settings" id="settings" hidden>
     <div class="grid">
       <label>Hotkey
         <input id="hotkey" readonly placeholder="Click, then press keys">
-        <small>Click the box and press the new combination.</small>
+        <small id="hotkey-note">Click the box and press the new combination.</small>
       </label>
-      <label class="wide">Patterns file <small>(same format as Log Sanitizer's config.json; empty = default)</small>
+      <label class="wide" id="patterns-file-row">Patterns file <small>(same format as Log Sanitizer's config.json; empty = default)</small>
         <input id="patterns-file" placeholder="" spellcheck="false">
       </label>
       <div class="checks">
         <label><input type="checkbox" id="paste-after"> Also paste over the selection</label>
         <label><input type="checkbox" id="show-toast"> Show notification</label>
-        <label><input type="checkbox" id="autostart"> Start with Windows</label>
-        <label><input type="checkbox" id="check-updates"> Check for updates</label>
+        <label><input type="checkbox" id="autostart"> <span id="autostart-label">Start with Windows</span></label>
+        <label id="check-updates-row"><input type="checkbox" id="check-updates"> Check for updates</label>
       </div>
       <label>Sanitizing mode
         <select id="mode">
           <option value="standard">Standard - secrets, personal data, credentials</option>
           <option value="strict">Strict - also all URL hosts, system paths, organisation name</option>
         </select>
+        <small id="mode-note" hidden>Managed by your organization</small>
       </label>
-      <label>Update channel
+      <label id="update-channel-row">Update channel
         <select id="update-channel">
           <option value="stable">Stable</option>
           <option value="beta">Beta</option>
         </select>
       </label>
+      <p class="managed-note" id="settings-managed-note" hidden>
+        Settings shown as read-only are managed by your organization. Application updates are installed by your IT department.
+      </p>
       <div class="row">
         <button id="save-settings">Save settings</button>
         <button class="ghost" id="open-patterns">Edit patterns file</button>

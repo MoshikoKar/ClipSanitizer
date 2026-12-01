@@ -1,0 +1,49 @@
+{
+  "$schema": "../schema/clipsanitizer-policy.schema.json",
+  "schema_version": 1,
+  "policy_id": "contoso-employee-ids",
+  "name": "Contoso employee identifier redaction",
+  "organization": "Contoso Ltd (example)",
+  "revision": 1,
+  "created": "2026-11-30T00:00:00Z",
+  "min_agent_version": "0.3.0",
+  "sanitization": { "mode": "standard" },
+  "mandatory_rules": ["employee-id"],
+  "include_rules": [
+    {
+      "id": "employee-id",
+      "name": "Employee number",
+      "description": "HR employee numbers EMP-123456. Hashed so the same employee keeps the same placeholder within one sanitization.",
+      "type": "regex",
+      "expression": "\\bEMP-\\d{6}\\b",
+      "hash": true,
+      "examples": [
+        { "input": "Ticket raised by EMP-004211 for EMP-004211 and EMP-117300", "expected": "Ticket raised by <HASHED_EMPLOYEE_ID> for <HASHED_EMPLOYEE_ID> and <HASHED_EMPLOYEE_ID>" },
+        { "input": "Template EMP-12345 has five digits only", "expected": "Template EMP-12345 has five digits only" }
+      ]
+    },
+    {
+      "id": "employee-number-field",
+      "name": "employeeNumber field",
+      "description": "Value of the employeeNumber field in JSON or XML exports from the HR system.",
+      "type": "field",
+      "expression": "employeeNumber",
+      "replacement": "<EMPLOYEE_NUMBER>",
+      "examples": [
+        { "input": "{\"employeeNumber\": \"88123\", \"dept\": \"Finance\"}", "expected": "{\"employeeNumber\": \"<EMPLOYEE_NUMBER>\", \"dept\": \"Finance\"}" },
+        { "input": "<employeeNumber>88123</employeeNumber>", "expected": "<employeeNumber><EMPLOYEE_NUMBER></employeeNumber>" }
+      ]
+    },
+    {
+      "id": "badge-id",
+      "name": "Badge id key/value",
+      "description": "badge_id=..., badge_id: ..., \"badge_id\": \"...\" in logs.",
+      "type": "key_value",
+      "expression": "badge_id",
+      "replacement": "<BADGE>",
+      "examples": [
+        { "input": "door=7 badge_id=B77120 result=denied", "expected": "door=7 badge_id=<BADGE> result=denied" }
+      ]
+    }
+  ]
+}
