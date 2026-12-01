@@ -84,13 +84,19 @@ function New-NextVersionMsi([string]$Path, [string]$Out) {
         $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($q))
         $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
         $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
     }
     $si = $db.GetType().InvokeMember("SummaryInformation", "GetProperty", $null, $db, @(20))
     $si.GetType().InvokeMember("Property", "SetProperty", $null, $si, @(9, ("{" + [guid]::NewGuid().ToString().ToUpper() + "}"))) | Out-Null
     $si.GetType().InvokeMember("Persist", "InvokeMethod", $null, $si, $null) | Out-Null
     $db.GetType().InvokeMember("Commit", "InvokeMethod", $null, $db, $null) | Out-Null
     foreach ($o in $si, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    $si = $null; $db = $null; $wi = $null
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+    # The database must be closed before msiexec / the deploy script open it.
+    for ($i = 0; $i -lt 20; $i++) {
+        try { $fs = [IO.File]::Open($Out, "Open", "ReadWrite", "None"); $fs.Close(); break } catch { Start-Sleep -Milliseconds 250 }
+    }
     return $next
 }
 
@@ -286,7 +292,7 @@ Assert ((Test-Path $Org1) -and (Test-Path $Org2)) "clipsan-policy build-msi made
 $code = Invoke-Msi $Org1 "org-rev1"
 Assert ($code -eq 0 -or $code -eq 3010) "organisation MSI (revision 1) installs with plain msiexec, no scripts (exit $code)"
 Assert ((Get-ActivePolicyRevision) -eq 1) "its policy (revision 1) is active and valid"
-Assert ((Get-ItemProperty "$PolicyKey\TrustedKeys" -ErrorAction SilentlyContinue).$KeyId) "its key is trusted"
+Assert ([bool](Get-ItemProperty "$PolicyKey\TrustedKeys" -ErrorAction SilentlyContinue).$KeyId) "its key is trusted"
 $pk = Get-ItemProperty $PolicyKey
 Assert ($pk.Enrolled -eq 1 -and $pk.RequiredPolicyId -eq "contoso-default" -and $pk.MinimumPolicyRevision -eq 1) "computer enrolled, policy id pinned, revision floor 1"
 Assert ((Get-ItemProperty "$PolicyKey\Support" -ErrorAction SilentlyContinue).Contact -eq "Contoso IT Service Desk") "support contact recorded"

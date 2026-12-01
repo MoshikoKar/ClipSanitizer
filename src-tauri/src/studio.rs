@@ -630,6 +630,9 @@ fn run_powershell(command: &str) -> Result<String, String> {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let out = std::process::Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        // Started from PowerShell 7, the child would inherit its module path and load PowerShell 7's
+        // incompatible security module (no Cert: drive). Windows PowerShell then uses its own defaults.
+        .env_remove("PSModulePath")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
