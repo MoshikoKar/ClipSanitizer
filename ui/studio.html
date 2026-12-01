@@ -77,16 +77,25 @@
       </section>
 
       <section class="card">
-        <h2><span class="step">6</span> What users may change</h2>
+        <h2><span class="step">6</span> User options <small>the default for everyone, and whether each user may change it</small></h2>
+        <table class="opts">
+          <thead><tr><th>Option</th><th>Default for everyone</th><th>Users may change it</th></tr></thead>
+          <tbody>
+            <tr><td>Hotkey</td>
+                <td><input id="p-hotkey" readonly placeholder="Click, then press keys" title="Click, then press the key combination"></td>
+                <td class="c"><input type="checkbox" id="p-hotkey-user" aria-label="Users may choose their own hotkey"></td></tr>
+            <tr><td>Paste over the selection after sanitizing</td>
+                <td><label class="check"><input type="checkbox" id="p-paste"> <span id="p-paste-state"></span></label></td>
+                <td class="c"><input type="checkbox" id="p-paste-user" aria-label="Users may turn paste-over on or off"></td></tr>
+            <tr><td>Show a notification after sanitizing</td>
+                <td><label class="check"><input type="checkbox" id="p-toast"> <span id="p-toast-state"></span></label></td>
+                <td class="c"><input type="checkbox" id="p-toast-user" aria-label="Users may turn notifications on or off"></td></tr>
+          </tbody>
+        </table>
+        <h3 class="sub">Fixed for everyone</h3>
         <div class="prefs">
-          <label>Hotkey <input id="p-hotkey" readonly placeholder="Click, then press keys"></label>
-          <label class="check"><input type="checkbox" id="p-hotkey-user"> users may choose their own hotkey</label>
-          <label class="check"><input type="checkbox" id="p-paste"> paste over the selection after sanitizing</label>
-          <label class="check"><input type="checkbox" id="p-paste-user"> users may change this</label>
-          <label class="check"><input type="checkbox" id="p-toast"> show a notification after sanitizing</label>
-          <label class="check"><input type="checkbox" id="p-toast-user"> users may change this</label>
-          <label class="check"><input type="checkbox" id="p-pause"> users may pause the hotkey from the tray</label>
-          <label class="check"><input type="checkbox" id="p-fallback"> with nothing selected, sanitize the clipboard instead</label>
+          <label class="check"><input type="checkbox" id="p-pause"> users may pause the hotkey from the tray menu</label>
+          <label class="check"><input type="checkbox" id="p-fallback"> with nothing selected, the hotkey sanitizes the clipboard instead</label>
           <label>Largest text accepted <span class="inline"><input id="p-max" type="number" min="1" max="256" step="1"> MB</span></label>
         </div>
       </section>
@@ -94,7 +103,7 @@
       <section class="card">
         <h2><span class="step">7</span> Validity <small>optional</small></h2>
         <div class="fields two">
-          <label>Expires on <small>empty = never; after this date agents use the built-in protection</small><input id="valid-until" type="date"></label>
+          <label>Expires on <small>empty = never; after this date managed computers stop sanitizing until a newer policy is deployed</small><input id="valid-until" type="date"></label>
           <label>Requires agent version or newer <input id="min-agent" placeholder="e.g. 0.3.0"></label>
         </div>
       </section>

@@ -43,7 +43,8 @@ const KEY_ENTROPY: &[u8] = b"ClipSanitizer Policy Studio signing key v1";
 // ----------------------------------------------------------------------------- authorization
 
 pub const NOT_ENABLED: &str = "The Policy Studio is not enabled on this computer. It is meant for the IT administrator's \
-    workstation: enable it there with Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio (as administrator).";
+    workstation: enable it there with Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio (as administrator), then run \
+    ClipSanitizerEnterprise.exe --studio.";
 
 /// May the current user use the Studio on this computer? Enabled by an administrator (HKLM, which
 /// standard users cannot write) and limited to members of the local Administrators group.
@@ -576,6 +577,7 @@ fn set_detect_version(script: &str, version: &str) -> String {
 
 fn readme(p: &Policy, msi_sha256: &str, msi_version: &str, info: &KeyInfo, now: i64) -> String {
     let contact = crate::managed::contact_hint(&p.support);
+    let next = p.revision + 1;
     format!("ClipSanitizer Enterprise deployment package
 ==========================================
 
@@ -586,9 +588,15 @@ Signing key  : {key_id}   fingerprint {fp}
 Built        : {built} with Policy Studio {agent}
 User contact : {contact}
 
-FILES
-  Install.cmd                          Install / upgrade the agent, trust the key, activate the policy.
-                                       Use it for new computers, agent upgrades AND policy updates.
+This folder installs the ClipSanitizer Enterprise agent and activates the signed policy above.
+Everything in it is safe to copy to a file share or a deployment tool: it contains no secrets.
+
+
+1. WHAT IS IN THIS FOLDER
+-------------------------
+  Install.cmd                          Install or upgrade the agent, trust the signing key, activate
+                                       the policy. Use it for new computers, agent upgrades AND policy
+                                       updates. Safe to run again.
   Update-Policy.cmd                    Only activate policy.json (computers that already ran Install.cmd).
   Uninstall.cmd                        Remove the agent, the policy and the trusted key.
   {msi_name}     The agent installer (do not rename: Install.cmd checks its SHA-256).
@@ -597,28 +605,94 @@ FILES
   Deploy-ClipSanitizerEnterprise.ps1   The engine behind the .cmd files (exit codes listed inside).
   Detect-ClipSanitizerEnterprise.ps1   Detection script for Intune / Configuration Manager.
 
-The private signing key is NOT in this folder. It stays in the Policy Studio of the administrator
-who built the package. Keep a backup of it (Policy Studio > Signing key > Back up): every computer
-trusts only this key, so without it you cannot publish policy updates.
+The PRIVATE signing key is NOT in this folder. It stays, encrypted, in the Policy Studio of the
+administrator who built the package. Keep a backup of it (Policy Studio > Publish > Back up...):
+every computer trusts only this key, so without it you cannot publish policy updates.
 
-DEPLOY
-  Manually (one computer)   Right-click Install.cmd > Run as administrator.
-  Intune (Win32 app)        Wrap this folder with IntuneWinAppUtil (setup file: Install.cmd).
-                            Install command:   Install.cmd
-                            Uninstall command: Uninstall.cmd
-                            Install behavior:  System.  Detection: Detect-ClipSanitizerEnterprise.ps1
-                            Return codes: 0 success, 3010 soft reboot, 1618 retry.
-  Configuration Manager     Application, deployment type Script Installer: Install.cmd / Uninstall.cmd,
-                            detection script Detect-ClipSanitizerEnterprise.ps1, run as System.
-  GPO                       Copy the folder to a share readable by Domain Computers and add
-                            \\\\server\\share\\<folder>\\Install.cmd as a computer Startup script.
+
+2. FIRST DEPLOYMENT
+-------------------
+  One computer (test)      Right-click Install.cmd > Run as administrator.
+  Intune (Win32 app)       Wrap this folder with IntuneWinAppUtil (setup file: Install.cmd).
+                           Install command:   Install.cmd
+                           Uninstall command: Uninstall.cmd
+                           Install behavior:  System.  Detection: Detect-ClipSanitizerEnterprise.ps1
+                           Return codes: 0 success, 3010 soft reboot, 1618 retry.
+  Configuration Manager    Application, deployment type Script Installer: Install.cmd / Uninstall.cmd,
+                           detection script Detect-ClipSanitizerEnterprise.ps1, run as System.
+  GPO                      Copy the folder to a share readable by Domain Computers and add
+                           \\\\server\\share\\<folder>\\Install.cmd as a computer Startup script.
   RMM (NinjaOne, Datto, Vicarius ...)  Copy the folder to the computer and run Install.cmd as SYSTEM.
 
-UPDATING THE POLICY LATER
-  Open Policy Studio on the computer that holds the signing key, change the rules, build a new
-  package (the revision goes up automatically) and run its Install.cmd or Update-Policy.cmd the
-  same way. Running agents switch to the new policy within seconds - no restart, no reinstall.
-  Agents refuse a policy with a lower revision than one they already use (rollback protection).
+After Install.cmd the computer is MANAGED. The agent starts for every user at sign-in and shows
+\"Organization policy active - {name}, revision {rev}\".
+
+
+3. UPDATING LATER
+-----------------
+You never uninstall first and never edit files in this folder. Every change starts the same way:
+
+  a) Open the Policy Studio on the IT computer that holds the signing key (see section 4).
+  b) Change the draft (it is still there from last time).
+  c) Click \"Build deployment package\". You get a NEW folder, revision {next}, {next_plus} ...
+     (the revision goes up by itself).
+  d) Deploy the new folder:
+
+     What changed                         Run on the computers         What happens
+     -----------------------------------  ---------------------------  ---------------------------------
+     Only the policy (rules, contact,     Update-Policy.cmd            policy.json is activated; running
+     user options), same agent version    (or Install.cmd)             agents switch within seconds - no
+                                                                       restart, no reinstall, no sign-out
+     New agent version (with or without   Install.cmd                  the MSI upgrades in place (no
+     policy changes)                                                   uninstall), then the policy is
+                                                                       activated; agents restart by
+                                                                       themselves
+
+     Simplest rule: always run Install.cmd from the newest folder - it handles both cases.
+
+  New agent version: first install the new MSI on the IT computer itself, then in the Studio click
+  \"Choose MSI...\" and select the new {msi_name}. The Studio refuses an MSI older than itself, so a
+  stale installer can never end up in a package.
+
+
+4. OPENING THE POLICY STUDIO (IT computer only)
+-----------------------------------------------
+  Once, in an elevated PowerShell in the AdminKit folder (enables the Studio on THIS computer only;
+  never deploy this to other computers):
+      .\\deploy\\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio
+
+  Then, as a local administrator, either:
+      Tray icon > open the window > Details > Policy Studio
+  or, in PowerShell:
+      & \"C:\\Program Files\\ClipSanitizer Enterprise\\ClipSanitizerEnterprise.exe\" --studio
+  or, in cmd.exe:
+      \"C:\\Program Files\\ClipSanitizer Enterprise\\ClipSanitizerEnterprise.exe\" --studio
+
+  On other computers --studio only shows \"The Policy Studio is not enabled on this computer\".
+
+
+5. RULES TO REMEMBER
+--------------------
+  - Always build from the same Studio with the same signing key ({key_id}). Computers trust only it.
+  - Never edit policy.json by hand: any change breaks the signature and managed computers stop
+    sanitizing until a valid policy is deployed.
+  - Old packages cannot be re-applied: once revision {next} is active, revision {rev} is refused
+    (rollback protection). Always deploy the newest folder.
+  - Managed computers never fall back to weaker rules. If their policy is missing, expired, damaged
+    or rolled back they stop sanitizing (\"Policy Error\") and show the user whom to contact, until
+    a valid policy is deployed. Fix it by running the newest Install.cmd or Update-Policy.cmd.
+  - Computers that never received a package are not managed: they use the built-in rules.
+  - The signing key is protected by Windows (DPAPI) against other users and other computers, but
+    not against programs running as the administrator who owns it. Use a dedicated, clean admin
+    account for the Studio and keep the key backup offline.
+
+
+6. CHECKING A COMPUTER
+----------------------
+  Status (JSON; exit 0 = installed and policy valid):
+      powershell -ExecutionPolicy Bypass -File Deploy-ClipSanitizerEnterprise.ps1 -Action Status
+  Logs: C:\\Windows\\Logs\\ClipSanitizer   Agent audit log: in the agent window, Details.
+
 
 EXIT CODES (Install.cmd / Update-Policy.cmd / Uninstall.cmd)
   0 success   3010 success, restart needed   1618 another installation running, retry
@@ -626,7 +700,8 @@ EXIT CODES (Install.cmd / Update-Policy.cmd / Uninstall.cmd)
   12 newer version installed   20 key fingerprint mismatch   30 policy rejected   40 not installed
 ",
         org = p.organization, name = p.name, id = p.policy_id, rev = p.revision, mode = p.sanitization.mode.as_str(),
-        key_id = info.key_id, fp = info.fingerprint, built = format_utc(now), agent = AGENT_VERSION, msi_name = MSI_NAME)
+        key_id = info.key_id, fp = info.fingerprint, built = format_utc(now), agent = AGENT_VERSION, msi_name = MSI_NAME,
+        next_plus = next + 1)
 }
 
 // ----------------------------------------------------------------------------- view
@@ -1000,6 +1075,12 @@ mod tests {
         assert!(install.contains(&info.msi_sha256) && install.contains(&info.fingerprint) && install.contains("-RequiredPolicyId contoso-ltd-policy"));
         assert!(install.contains("\r\n") && !install.replace("\r\n", "").contains('\n'), "batch files must use CRLF");
         assert!(std::fs::read_to_string(dir.join("Detect-ClipSanitizerEnterprise.ps1")).unwrap().contains(&format!("$MinimumVersion = \"{AGENT_VERSION}\"")));
+        // The README explains first deployment, updates and how to open the Studio.
+        let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+        for needle in ["FIRST DEPLOYMENT", "UPDATING LATER", "Update-Policy.cmd", "-Action EnableStudio",
+                       "ClipSanitizerEnterprise.exe\" --studio", "revision 6", "IT Service Desk"] {
+            assert!(readme.contains(needle), "README lacks {needle}");
+        }
         // Nothing in the package contains the private key.
         let secret = signing::private_key_file(&key, "");
         let seed_line = secret.lines().find(|l| l.contains("private_key")).unwrap().split('"').nth(3).unwrap().to_string();

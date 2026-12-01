@@ -50,6 +50,14 @@ table.rules .mc { font-size: 11px; color: var(--muted); display: inline-flex; ga
 button.x { border: none; background: transparent; color: var(--muted); padding: 2px 8px; font-size: 16px; }
 button.x:hover { color: var(--error); }
 
+table.opts { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.opts th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 6px 6px; }
+table.opts td { padding: 5px 6px; border-top: 1px solid var(--border); vertical-align: middle; }
+table.opts td:first-child { font-weight: 600; width: 45%; }
+table.opts td.c, table.opts th:last-child { text-align: center; width: 1%; white-space: nowrap; }
+table.opts #p-hotkey { width: 100%; max-width: 260px; cursor: pointer; font-family: "Cascadia Mono", Consolas, monospace; }
+table.opts label.check { display: inline-flex; align-items: center; gap: 7px; font-weight: 400; }
+h3.sub { margin: 14px 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
 .prefs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; align-items: center; }
 .prefs label.check { flex-direction: row; align-items: center; gap: 7px; font-weight: 400; }
 .prefs #p-hotkey { cursor: pointer; font-family: "Cascadia Mono", Consolas, monospace; }

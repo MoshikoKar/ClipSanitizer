@@ -292,10 +292,15 @@ function renderPrefs() {
     ["p-pause", () => sec.allow_pause, (v) => (sec.allow_pause = v)],
     ["p-fallback", () => sec.allow_clipboard_fallback, (v) => (sec.allow_clipboard_fallback = v)],
   ];
+  const states = () => {
+    $("p-paste-state").textContent = up.paste_after.default ? "on" : "off";
+    $("p-toast-state").textContent = up.show_notifications.default ? "on" : "off";
+  };
   for (const [id, get, set] of pairs) {
     $(id).checked = !!get();
-    $(id).onchange = () => { set($(id).checked); changed({ test: false }); };
+    $(id).onchange = () => { set($(id).checked); states(); changed({ test: false }); };
   }
+  states();
   $("p-hotkey").value = up.hotkey.default;
   $("p-max").value = Math.max(1, Math.round(sec.max_input_bytes / 1048576));
   $("p-max").onchange = () => {

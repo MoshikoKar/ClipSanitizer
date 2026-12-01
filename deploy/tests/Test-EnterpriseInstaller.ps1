@@ -160,10 +160,14 @@ $code = Invoke-Deploy @{ Action = "EnableStudio" }
 Assert ($code -eq 0 -and (Get-MachineStatus).policy_studio_enabled -eq $true) "EnableStudio turns the Policy Studio on (exit $code)"
 $code = Invoke-Deploy @{ Action = "DisableStudio" }
 Assert ($code -eq 0 -and (Get-MachineStatus).policy_studio_enabled -eq $false) "DisableStudio turns it off again (exit $code)"
-$PolicyStudioSddl = (Get-Acl -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\ClipSanitizer\Enterprise").Access |
-    Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-32-545" -and
-                   ([int]$_.RegistryRights -band (0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000)) -ne 0 }
-Assert (-not $PolicyStudioSddl) "Users cannot write the enrollment / Policy Studio switches (HKLM Policies)"
+# SIDs directly: registry ACLs hold capability SIDs that cannot be translated to names.
+# Write-type rights incl. generic ones: SetValue, CreateSubKey, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL / WRITE.
+$keyWriteMask = 0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+$usersWriteKey = (Get-Acl -Path $PolicyKey).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+    $_.AccessControlType -eq "Allow" -and $_.IdentityReference.Value -in @("S-1-5-32-545", "S-1-1-0", "S-1-5-11") -and
+    ([int64][int]$_.RegistryRights -band $keyWriteMask) -ne 0
+}
+Assert (-not $usersWriteKey) "Users cannot write the enrollment / Policy Studio switches (HKLM Policies)"
 
 $acl = Get-Acl -LiteralPath $DataDir
 Assert ($acl.AreAccessRulesProtected) "policy folder does not inherit ProgramData permissions"

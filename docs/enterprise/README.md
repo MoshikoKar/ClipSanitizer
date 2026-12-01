@@ -90,8 +90,8 @@ drops back to the built-in rules ([protection-states.md](protection-states.md)).
 2. Enable the Policy Studio there, once, in an elevated PowerShell. It is off on every computer by
    default and, even when on, limited to local Administrators:
    `.\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio` (the script is in the AdminKit).
-3. Open the window from the tray icon > **Details** > **Policy Studio** (or run
-   `"C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio`).
+3. Open the Studio: tray icon > open the window > **Details** > **Policy Studio**, or in PowerShell
+   `& "C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio`.
 4. Fill in the organisation name and IT contact, adjust the rules, try them in **Test**.
 5. **Publish**: create the signing key (once, then **Back up**), choose the MSI, **Build deployment
    package**. You get a folder with the MSI, the signed `policy.json` and `Install.cmd`.

@@ -14,9 +14,24 @@ you prepare the policy is also your first test machine.
    `.\deploy\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio`. This sets
    `HKLM\SOFTWARE\Policies\ClipSanitizer\Enterprise\PolicyStudio = 1`. Never deploy this setting to
    endpoints. `-Action DisableStudio` turns it off again.
-3. **Open the Studio.** Tray icon > open the window > **Details** > **Policy Studio**. The button appears
-   only for authorised users. You can also run
-   `"C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio`.
+3. **Open the Studio**, as a local administrator, in either of two ways:
+   - Tray icon > open the window > **Details** > **Policy Studio**. The button appears only for
+     authorised users.
+   - From the command line:
+
+   ```powershell
+   # PowerShell
+   & "C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio
+   ```
+
+   ```bat
+   rem cmd.exe, or Win+R
+   "C:\Program Files\ClipSanitizer Enterprise\ClipSanitizerEnterprise.exe" --studio
+   ```
+
+   If the agent is already running, the command opens the Studio in it. Otherwise it starts the agent
+   and opens the Studio. On a computer where the Studio is not enabled, or for a user who is not a local
+   administrator, you only get a notification explaining why.
 4. **Fill in the seven sections.** Every change is saved as a draft on this computer and checked
    immediately. Problems appear in the **Check** panel.
 
@@ -27,7 +42,7 @@ you prepare the policy is also your first test machine.
    | 3 Built-in protection | Standard or Strict mode; untick built-in rules you do not want. Credential rules are always on |
    | 4 Always hide | Your own values: words or phrases (project names), domains, setting values (`employee_id=...`), JSON / XML fields, or a regular expression. Optional label and replacement text, or a pseudonym (the same value always becomes the same token) |
    | 5 Never hide | Exceptions, such as public product names or build numbers. Exceptions can never preserve passwords, keys or other credentials |
-   | 6 What users may change | Default hotkey, paste-over-selection, notifications, and whether users may change each one; pause; clipboard fallback; maximum text size |
+   | 6 User options | A table with one row per option (hotkey, paste over the selection, notification). **Default for everyone** sets the value; tick **Users may change it** to let each user override that one option in their own Settings. Below it, the settings that are fixed for everyone: tray pause, clipboard fallback and maximum text size |
    | 7 Validity | Optional expiry date and minimum agent version |
 
 5. **Test.** Paste real-looking sample text, such as a config file, a log or an e-mail, into **Test** and
