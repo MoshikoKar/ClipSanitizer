@@ -8,7 +8,8 @@
   - C:\ProgramData\ClipSanitizer\Enterprise with a protected ACL: SYSTEM + Administrators full
     control, Users read-only (no inheritance from ProgramData, which lets Users create files).
     Set with icacls and well-known SIDs so it works on every Windows display language (/L: links are
-    never followed). icacls does not change the owner: if a standard user pre-created the folder, the
+    never followed; no /T: on files the (OI)(CI) grants fail and /T would leave an existing policy.json with
+    an empty DACL, unreadable after an upgrade; Windows propagates the inheritable ACEs to the files). icacls does not change the owner: if a standard user pre-created the folder, the
     agent refuses the policy (it checks what the user may modify) until Deploy-ClipSanitizerEnterprise.ps1
     -Action SetPolicy (or Install -PolicyFile) moves the untrusted folder aside and recreates it.
   - "ClipSanitizer Enterprise" Application event log source (message file: EventCreate.exe,
@@ -58,7 +59,7 @@
 
     <!-- Protect the policy folder on install / upgrade / repair (deferred, as SYSTEM). -->
     <CustomAction Id="CSSetDataAclCmd" Property="CSSetDataAcl"
-                  Value="&quot;[System64Folder]icacls.exe&quot; &quot;[CSEnterpriseData].&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T /C /L /Q" />
+                  Value="&quot;[System64Folder]icacls.exe&quot; &quot;[CSEnterpriseData].&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /C /L /Q" />
     <CustomAction Id="CSSetDataAcl" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
 
     <InstallExecuteSequence>

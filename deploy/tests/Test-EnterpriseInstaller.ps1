@@ -117,11 +117,20 @@ Assert (Test-Path $PolicyFile) "policy deployed"
 
 $acl = Get-Acl -LiteralPath $DataDir
 Assert ($acl.AreAccessRulesProtected) "policy folder does not inherit ProgramData permissions"
-$usersWrite = $acl.Access | Where-Object {
-    $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -in @("S-1-5-32-545", "S-1-1-0", "S-1-5-11") -and
-    ($_.FileSystemRights -band ([Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Modify)) -ne 0
+# Write-type rights only (Modify also contains the read / execute bits that Users legitimately have).
+$writeMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+$nonAdmins = @("S-1-5-32-545", "S-1-1-0", "S-1-5-11")
+foreach ($item in $DataDir, $PolicyFile) {
+    $usersWrite = (Get-Acl -LiteralPath $item).Access | Where-Object {
+        $_.AccessControlType -eq "Allow" -and
+        $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -in $nonAdmins -and
+        ([int]$_.FileSystemRights -band $writeMask) -ne 0
+    }
+    Assert (-not $usersWrite) "Users / Everyone / Authenticated Users cannot write $item"
 }
-Assert (-not $usersWrite) "Users / Everyone / Authenticated Users cannot write the policy folder"
+$fileAcl = Get-Acl -LiteralPath $PolicyFile
+Assert (@($fileAcl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-32-545" }).Count -ge 1) "Users can read the policy file (agents run as the user)"
+Assert (@($fileAcl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-18" }).Count -ge 1) "SYSTEM can access the policy file (no empty DACL)"
 
 # ---------------------------------------------------------------- idempotency, rejection, update
 $code = Invoke-Deploy @{ Action = "Install"; MsiPath = $MsiPath; PolicyFile = $Rev1 }

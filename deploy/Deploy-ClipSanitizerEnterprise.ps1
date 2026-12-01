@@ -202,7 +202,10 @@ function Set-DataDirAcl {
     Initialize-TrustedFolder $DataDir
     $r = Invoke-Native { icacls.exe $root /setowner "*S-1-5-32-544" /T /C /L /Q }
     if ($r.ExitCode -ne 0) { throw "icacls /setowner failed on ${root}: $($r.Output)" }
-    $r = Invoke-Native { icacls.exe $root /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /C /L /Q }
+    # No /T: the (OI)(CI) grants are invalid on files, so /T would strip each existing file's inherited ACEs
+    # and leave it with an EMPTY DACL (unreadable even for SYSTEM). Windows propagates the inheritable ACEs
+    # to the folder's children itself.
+    $r = Invoke-Native { icacls.exe $root /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /C /L /Q }
     if ($r.ExitCode -ne 0) { throw "icacls failed on ${root}: $($r.Output)" }
 }
 
