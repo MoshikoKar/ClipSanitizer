@@ -334,7 +334,7 @@ function renderPublish() {
   $("out-state").textContent = view.out_dir;
   $("sign-state").textContent = view.signing_subject
     ? `Scripts signed by ${view.signing_subject}`
-    : "Not signed - required where a GPO enforces AllSigned";
+    : "Optional. The .msi and Vicarius-Install.cmd need no signing, even under an AllSigned GPO. Only the PowerShell scripts in Advanced need it there.";
   $("sign-state").className = view.signing_subject ? "" : "muted";
   $("ts-url").value = view.timestamp_url || "";
   const b = view.last_build;

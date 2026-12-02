@@ -39,6 +39,11 @@ const DEPLOY_SCRIPT: &str = include_str!("../../deploy/Deploy-ClipSanitizerEnter
 const DETECT_SCRIPT: &str = include_str!("../../deploy/Detect-ClipSanitizerEnterprise.ps1");
 const VICARIUS_SCRIPT: &str = include_str!("../../deploy/vicarius/Install-ClipSanitizerPackage.ps1");
 pub const VICARIUS_NAME: &str = "Vicarius-Install.ps1";
+/// Top-level CMD vScript for Vicarius: install and update, no signing needed even under an AllSigned GPO,
+/// and nothing package-specific in it (it installs whichever .msi is attached), so one vScript serves
+/// every future package.
+pub const VICARIUS_CMD_NAME: &str = "Vicarius-Install.cmd";
+const VICARIUS_CMD: &str = include_str!("../../deploy/vicarius/Vicarius-Install.cmd");
 /// Package scripts that run as PowerShell files on endpoints (signed when a certificate is selected).
 const SIGNED_SCRIPTS: [&str; 3] = ["Deploy-ClipSanitizerEnterprise.ps1", "Detect-ClipSanitizerEnterprise.ps1", VICARIUS_NAME];
 /// Sub-folder for scripts and raw files; the package root holds only the organisation MSI and README.txt.
@@ -556,6 +561,7 @@ fn write_package_files(dir: &Path, p: &Policy, signed: &str, key: &SigningKey, m
     clipsan_core::provision::build_msi(msi, &dir.join(&msi_file), &bundle)?;
     let msi_sha256 = sha256_file(&dir.join(&msi_file))?;
     put(dir, "README.txt", &crlf(&readme(p, &msi_file, &msi_sha256, msi_version, info, now)))?;
+    put(dir, VICARIUS_CMD_NAME, &crlf(VICARIUS_CMD))?;
 
     let adv = dir.join(ADVANCED);
     std::fs::create_dir(&adv).map_err(|e| format!("Cannot create {}: {e}", adv.display()))?;
@@ -731,6 +737,13 @@ It installs ClipSanitizer AND applies your organization's policy.
 No scripts, no PowerShell, no certificates - it works on every computer,
 including where Group Policy only allows signed PowerShell scripts.
 
+REQUIREMENT: the Microsoft Edge WebView2 Runtime. Windows 10/11 and Windows
+Server 2022+ have it. Windows Server 2016/2019 usually do not - install it
+first (\"Evergreen Standalone Installer\", x64, from
+https://developer.microsoft.com/microsoft-edge/webview2/ ; silent:
+MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install).
+Without it ClipSanitizer shows \"Could not find the WebView2 Runtime\".
+
 
 1. INSTALL ON ONE COMPUTER
    Double-click {msi_file} (you will be asked for administrator rights).
@@ -753,10 +766,15 @@ including where Group Policy only allows signed PowerShell scripts.
                    > Required, assigned to a device group.
    Configuration   Application > Windows Installer (*.msi file) > {msi_file}
    Manager         > deploy to a device collection.
-   Vicarius / any  Install command:   msiexec /i \"{msi_file}\" /qn /norestart
-   other tool      Uninstall command: msiexec /x \"{msi_file}\" /qn
-   that installs   Success exit codes: 0 and 3010 (3010 = restart pending).
-   an MSI
+   Vicarius        Automation > Run Script > Write Script > Windows > select CMD
+   (vRx)           (NOT PowerShell - in PowerShell mode it is saved as a .ps1 and an
+                   AllSigned GPO blocks it) > paste Vicarius-Install.cmd >
+                   attach {msi_file} > run. Exit 0 = success.
+                   Exit 2 = WebView2 Runtime missing (see REQUIREMENT): also
+                   attach MicrosoftEdgeWebView2RuntimeInstallerX64.exe.
+   Any other tool  Install command:   msiexec /i \"{msi_file}\" /qn /norestart
+   that installs   Uninstall command: msiexec /x \"{msi_file}\" /qn
+   an MSI          Success exit codes: 0 and 3010 (3010 = restart pending).
 
 
 3. CHECK THAT IT WORKS
@@ -791,10 +809,10 @@ For scripted deployments and troubleshooting. Not needed for the steps above.
   Install.cmd / Update-Policy.cmd / Uninstall.cmd   scripted install, policy-only update, full removal
   Deploy-ClipSanitizerEnterprise.ps1                 the script behind them (-Action Status for a health check)
   Detect-ClipSanitizerEnterprise.ps1                 Intune / Configuration Manager detection script
-  Vicarius-Install.ps1                               vScript for a zipped copy of this folder
+  Vicarius-Install.ps1                               PowerShell vScript for a zipped copy (needs signing under AllSigned)
   policy.json, signing-key.public.json               the signed policy and the public key inside the .msi
 These are PowerShell scripts: where Group Policy enforces \"AllSigned\", they run only
-if they were signed (Policy Studio > Publish > Code signing). The .msi needs none of this.
+if they were signed (Policy Studio > Publish > Code signing). The .msi and Vicarius-Install.cmd need none of this.
 
 Policy Studio on the IT computer (enable once, as administrator, in the AdminKit folder):
     .\\deploy\\Deploy-ClipSanitizerEnterprise.ps1 -Action EnableStudio
@@ -1223,7 +1241,7 @@ mod tests {
         // The top level holds only what a help-desk technician needs.
         let mut top: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         top.sort();
-        let mut want = vec![ADVANCED.to_string(), "README.txt".to_string(), format!("{name}.msi")];
+        let mut want = vec![ADVANCED.to_string(), "README.txt".to_string(), VICARIUS_CMD_NAME.to_string(), format!("{name}.msi")];
         want.sort();
         assert_eq!(top, want);
         let adv = dir.join(ADVANCED);
@@ -1252,6 +1270,21 @@ mod tests {
         assert!(std::fs::read_to_string(adv.join("Detect-ClipSanitizerEnterprise.ps1")).unwrap().contains(&format!("$MinimumVersion = \"{AGENT_VERSION}\"")));
         let vs = std::fs::read_to_string(adv.join(VICARIUS_NAME)).unwrap();
         assert!(vs.contains(&format!("$ZipName  = \"{name}.zip\"")), "vScript zip name");
+        // The CMD vScript installs whichever .msi is attached, runs no PowerShell and uses CRLF.
+        let vc = std::fs::read_to_string(dir.join(VICARIUS_CMD_NAME)).unwrap();
+        assert!(vc.contains("msiexec.exe /i \"%MSI%\" /qn /norestart") && !vc.contains(&name));
+        assert!(!vc.to_lowercase().contains("powershell.exe") && !vc.replace("\r\n", "").contains('\n'));
+        // It runs in cmd and stops before msiexec without exactly one attached .msi.
+        let lone = root.join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::write(lone.join(VICARIUS_CMD_NAME), &vc).unwrap();
+        let run = || std::process::Command::new("cmd.exe").arg("/c").arg(lone.join(VICARIUS_CMD_NAME)).current_dir(&lone).output().unwrap();
+        let out = run();
+        assert_eq!(out.status.code(), Some(1619), "{}", String::from_utf8_lossy(&out.stdout));
+        std::fs::write(lone.join("a.msi"), "").unwrap();
+        std::fs::write(lone.join("b.msi"), "").unwrap();
+        let out = run();
+        assert_eq!(out.status.code(), Some(87), "{}", String::from_utf8_lossy(&out.stdout));
         // The README is a help-desk guide around the single MSI.
         let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
         for needle in [format!("THE ONLY FILE YOU NEED: {name}.msi"), "Software installation".into(), "Line-of-business app".into(),

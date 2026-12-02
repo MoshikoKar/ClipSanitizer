@@ -49,9 +49,12 @@ function Invoke-TauriBuild([string[]]$TauriArgs) {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        cargo tauri build @TauriArgs
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "cargo tauri not available or build failed; trying npx @tauri-apps/cli..."
+        # A locally installed `cargo tauri` wins; otherwise the prebuilt CLI from npm (seconds, instead of
+        # compiling tauri-cli for ~10 minutes - this is what CI and the release workflow use).
+        if (Get-Command cargo-tauri -ErrorAction SilentlyContinue) {
+            cargo tauri build @TauriArgs
+        } else {
+            Write-Host "cargo-tauri not installed; using the prebuilt @tauri-apps/cli@2 from npm"
             npx --yes @tauri-apps/cli@2 build @TauriArgs
         }
     } finally { $ErrorActionPreference = $saved }

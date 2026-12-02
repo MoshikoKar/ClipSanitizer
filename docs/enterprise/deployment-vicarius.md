@@ -4,16 +4,41 @@ Vicarius runs PowerShell scripts on endpoints as **SYSTEM** through its agent. U
 `Deploy-ClipSanitizerEnterprise.ps1`: it is a single self-contained file, idempotent, and returns explicit
 exit codes that vScript reports as success or failure.
 
-## Simplest: deploy the organisation MSI
+## Simplest: CMD vScript + the organisation MSI (no signing needed)
 
-If your Vicarius setup can deploy an application package (MSI), deploy the package's single `.msi`
-(for example `ClipSanitizer-mind-policy-rev2.msi`) with the install command
-`msiexec /i "ClipSanitizer-mind-policy-rev2.msi" /qn /norestart` (success: exit 0 or 3010). It installs
-the agent and the policy, and runs no PowerShell, so it is not affected by an `AllSigned` GPO.
+Every package has `Vicarius-Install.cmd` next to its `.msi`. Neither runs PowerShell, so an `AllSigned`
+GPO does not affect them and no code-signing certificate is needed.
 
-## Deploy with a vScript
+1. Automation > Run Script > Write Script > **Windows** > click **CMD**. The CMD button must be the
+   highlighted one. In **PowerShell** mode Vicarius saves whatever you paste as a `.ps1` file, and an
+   `AllSigned` GPO then blocks it with "... .ps1 is not digitally signed", even if the content is CMD.
+2. Paste the content of `Vicarius-Install.cmd`. It contains no file names or versions, so the same
+   vScript serves every future package: for a new agent version or policy revision only replace the
+   attached `.msi`.
+3. Attach the package's `.msi` (any name, exactly one), not a ZIP. On Windows Server 2016/2019, which
+   lack the Microsoft Edge WebView2 Runtime, also attach `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`
+   (Evergreen Standalone Installer, x64); it is installed only where missing.
+4. Run as SYSTEM. The output shows the installed version and policy revision before and after.
 
-Every package the Policy Studio builds contains `Vicarius-Install.ps1`, a vScript preset to that package
+The same script installs and updates:
+
+| On the computer | Result |
+|---|---|
+| nothing installed | agent + policy installed |
+| an older package | upgraded in place (never uninstall first) |
+| this same package | nothing changes, exit 0 |
+| a newer package | the older one is refused (rollback protection), exit 1603 |
+
+Exit codes: 0 success (3010/1641 "restart pending" are reported as 0), 2 installed but WebView2 is
+missing, 1619 no `.msi` attached, 87 more than one `.msi` attached, other = msiexec error (the relevant
+log lines are printed; the full log is in SYSTEM's `%TEMP%`).
+
+If your Vicarius setup can deploy an application package (MSI), you can instead deploy the `.msi` with
+the install command `msiexec /i "ClipSanitizer-mind-policy-rev3.msi" /qn /norestart` (success: 0 or 3010).
+
+## Deploy with a PowerShell vScript (ZIP)
+
+Use this only where PowerShell scripts may run, or where you sign them (see below). Every package the Policy Studio builds contains `Vicarius-Install.ps1`, a vScript preset to that package
 (source: [deploy/vicarius/Install-ClipSanitizerPackage.ps1](../../deploy/vicarius/Install-ClipSanitizerPackage.ps1)).
 
 1. Zip the package folder under its own name, for example `ClipSanitizer-mind-policy-rev2.zip`.
@@ -32,8 +57,8 @@ Every package the Policy Studio builds contains `Vicarius-Install.ps1`, a vScrip
 ### Networks with `MachinePolicy AllSigned`
 
 "File ... .ps1 cannot be loaded ... is not digitally signed" means a GPO requires signed PowerShell
-scripts, and the vScript (which the Vicarius agent stores as a `.ps1` file) is not signed. Nothing
-bypasses this. Sign the scripts: select your code-signing certificate in the Policy Studio, deploy that
+scripts, and the vScript (which the Vicarius agent stores as a `.ps1` file) is not signed. Use the CMD
+vScript above, which needs no signing. Or sign the scripts: select your code-signing certificate in the Policy Studio, deploy that
 certificate to Trusted Root and Trusted Publishers by GPO, and use the signed `Vicarius-Install.ps1` from
 the package byte-for-byte. Step by step: [code-signing.md](code-signing.md).
 

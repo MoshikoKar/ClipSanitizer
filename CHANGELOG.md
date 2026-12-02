@@ -4,6 +4,21 @@ All notable changes to Clip Sanitizer are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-02
+
+### Enterprise
+
+- Vicarius without code signing: every Policy Studio package now has `Vicarius-Install.cmd`, a CMD vScript
+  (no PowerShell, so a GPO enforcing AllSigned does not apply) that installs **and** updates: it installs
+  whichever `.msi` is attached, so the same vScript serves every future package, and reports the installed
+  version and policy revision before and after. It also installs the Microsoft Edge WebView2 Runtime where
+  it is missing (Windows Server 2016/2019) when its standalone installer is attached, and fails with exit 2
+  instead of reporting success when the agent cannot start without it
+- Package README: WebView2 requirement, Vicarius steps (select CMD, not PowerShell)
+- Policy Studio: code signing is labelled optional - only the PowerShell scripts in `Advanced` need it
+- CI and release: the Tauri CLI comes prebuilt from npm instead of compiling for ~10 minutes; release builds
+  are cached
+
 ## [0.3.1] - 2026-12-01
 
 ### Enterprise

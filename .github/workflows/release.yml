@@ -18,8 +18,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          cache-bin: "false"   # build.ps1 uses the prebuilt @tauri-apps/cli from npm (no cargo install)
 
       - name: Build release assets
         shell: pwsh

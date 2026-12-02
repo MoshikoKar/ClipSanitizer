@@ -4,6 +4,7 @@ name: CI
 # - both jobs run in parallel and reuse compiled dependencies (rust-cache);
 # - a newer push to the same branch cancels the run still in progress;
 # - documentation-only changes do not run CI at all;
+# - the Tauri CLI is the prebuilt npm package (build.ps1), not a 10-minute `cargo install`;
 # - the previous release's MSI (upgrade test) is built once and then restored from the cache, and the
 #   "next version" MSI is made by editing the built MSI instead of a second full build.
 
@@ -79,15 +80,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust builds and the Tauri CLI
+      - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
           key: installer
-
-      - name: Install Tauri CLI (skipped when cached)
-        shell: pwsh
-        run: |
-          if (-not (Get-Command cargo-tauri -ErrorAction SilentlyContinue)) { cargo install tauri-cli --version "^2" --locked }
+          cache-bin: "false"   # never restore a stale cargo-tauri; build.ps1 uses the prebuilt npm CLI
 
       - name: Build Enterprise MSI
         shell: pwsh

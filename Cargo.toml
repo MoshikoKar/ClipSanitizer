@@ -4,7 +4,15 @@ members = ["src-tauri", "crates/clipsan-core", "crates/clipsan-policy"]
 
 [workspace.package]
 # Single version source for the app (both editions), the core library and the policy tool.
-version = "0.3.1"
+version = "0.3.2"
+
+# Tests run the detection engine over large fixtures; unoptimised regex makes that minutes long.
+# Optimising dependencies (compiled once, then cached) and the engine keeps `cargo test` short.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.clipsan-core]
+opt-level = 2
 
 [profile.release]
 opt-level = "s"
