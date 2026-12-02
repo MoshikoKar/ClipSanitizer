@@ -35,7 +35,7 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          key: test
+          key: test-depsopt2   # bump when [profile.dev] changes: the cache key does not include profiles
 
       - name: Test (core, policy tool, Personal edition)
         run: cargo test --workspace
